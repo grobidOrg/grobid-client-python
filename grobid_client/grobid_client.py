@@ -1111,18 +1111,41 @@ class GrobidClient(ApiClient):
         for a private one read without the rights, as for a missing one), a
         gated one, or a rejected token. Anything else (a file missing from a
         readable repository, a network failure) gives None.
+
+        A gated repository can be listed by anyone: it is reading a file of it
+        that fails, so this is asked on reads as well as on listings.
         """
-        cause = error.__cause__ if isinstance(error, FileNotFoundError) else error
-        names = {cls.__name__ for cls in type(cause).__mro__} if cause is not None else set()
-        status = getattr(getattr(cause, "response", None), "status_code", None)
+        # The Hub's error is seldom the one that surfaces: the file system
+        # raises FileNotFoundError from it, and zipfile, reading a zip it is
+        # refused, reports "not a zip file" over it
+        chain: List[BaseException] = []
+        link: Optional[BaseException] = error
+        while link is not None and link not in chain:
+            chain.append(link)
+            link = link.__cause__ or link.__context__
+        names = {cls.__name__ for link in chain for cls in type(link).__mro__}
+        statuses = {getattr(getattr(link, "response", None), "status_code", None) for link in chain}
         unreachable = bool(names & {"RepositoryNotFoundError", "BucketNotFoundError"})
-        if not unreachable and not ("HfHubHTTPError" in names and status in (401, 403)):
+        if not unreachable and not ("HfHubHTTPError" in names and statuses & {401, 403}):
             return None
 
         hub = self._import_huggingface_hub()
         token = self.hf_token
         if token is None and not hub.constants.HF_HUB_DISABLE_IMPLICIT_TOKEN:
             token = hub.get_token()
+        if "GatedRepoError" in names:
+            if token is None:
+                return HubAccessError(
+                    f"Cannot read {uri}: the repository is gated and no Hugging Face token was "
+                    "found. Ask for access on its page, then log in with `hf auth login`, set the "
+                    "HF_TOKEN environment variable, or pass a token (--hf-token on the command "
+                    "line, hf_token= in Python)."
+                )
+            return HubAccessError(
+                f"Cannot read {uri}: the repository is gated and the account of the Hugging Face "
+                "token in use has not been given access. Ask for it on the repository's page "
+                "(`hf auth whoami` tells which account that is)."
+            )
         if token is None:
             return HubAccessError(
                 f"Cannot read {uri}: it does not exist, or it is private or gated and no "
@@ -1132,9 +1155,22 @@ class GrobidClient(ApiClient):
             )
         return HubAccessError(
             f"Cannot read {uri}: it does not exist, or the Hugging Face token in use has no "
-            "access to it (access to a gated dataset is requested on its page). Check the "
-            "name, and the account with `hf auth whoami`."
+            "access to it. Check the name, and the account with `hf auth whoami`."
         )
+
+    def _raise_if_unreachable(self, uri: str, error: BaseException) -> None:
+        """Raise HubAccessError when `error` means the source of uri cannot be read.
+
+        Such a failure is not one document's: no file of that repository will
+        be read until the caller authenticates, so the run stops and says so
+        rather than report every document as failed.
+        """
+        if isinstance(error, HubAccessError):
+            raise error
+        if self._is_hf(uri):
+            access_error = self._hf_access_error(uri, error)
+            if access_error is not None:
+                raise access_error from error
 
     def _hf_open(self, uri: str) -> BinaryIO:
         """Open a Hub file as a seekable binary stream (HTTP range-streamed).
@@ -1145,9 +1181,7 @@ class GrobidClient(ApiClient):
         try:
             return self._hf_fs().open(uri, "rb")
         except Exception as e:
-            access_error = self._hf_access_error(uri, e)
-            if access_error is not None:
-                raise access_error from e
+            self._raise_if_unreachable(uri, e)
             raise
 
     def _resolve_hf_paths(self, uri: str) -> list:
@@ -1187,9 +1221,7 @@ class GrobidClient(ApiClient):
         except ImportError:
             raise
         except Exception as e:
-            access_error = self._hf_access_error(uri, e)
-            if access_error is not None:
-                raise access_error from e
+            self._raise_if_unreachable(uri, e)
             if isinstance(e, FileNotFoundError):
                 self.logger.warning(f"Input path does not exist: {uri}")
                 return []
@@ -1573,8 +1605,9 @@ class GrobidClient(ApiClient):
             # Without credentials no s3:// archive of the run can be read:
             # stop, so that the caller can say so (and suggest
             # --no-sign-request) rather than report nothing to process.
-            # The same goes for a hf:// repository that cannot be reached.
-            if _is_missing_credentials(e) or isinstance(e, HubAccessError):
+            # The same goes for a hf:// repository that cannot be read.
+            self._raise_if_unreachable(archive_path, e)
+            if _is_missing_credentials(e):
                 raise
             self.logger.error(f"Could not open archive {archive_path}: {str(e)}")
             return 0, 0, 0, 0
@@ -1776,6 +1809,7 @@ class GrobidClient(ApiClient):
                         with self._remote_open(uri) as source:
                             document = io.BytesIO(source.read())
                     except Exception as e:
+                        self._raise_if_unreachable(uri, e)
                         self.logger.error(f"Failed to fetch {uri}: {str(e)}")
                         error_count += 1
                         continue
@@ -1823,6 +1857,7 @@ class GrobidClient(ApiClient):
                             shutil.copyfileobj(src, out_file)
                         local_files.append(dest)
                     except Exception as e:
+                        self._raise_if_unreachable(uri, e)
                         self.logger.error(f"Failed to fetch {uri}: {str(e)}")
                         error_count += 1
 

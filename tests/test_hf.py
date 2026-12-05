@@ -59,12 +59,17 @@ class FakeHub:
     `files` maps a path without its scheme (datasets/acme/papers/a.pdf) to its
     bytes. A path under one of the `unreachable` roots fails the way a private
     or missing repository does: FileNotFoundError caused by the given error.
+    A path under one of the `gated` roots is listed and opened as any other,
+    and fails when its bytes are read, the way a gated repository does for
+    who has not been given access.
     """
 
-    def __init__(self, files, unreachable=None):
+    def __init__(self, files, unreachable=None, gated=None):
         self.files = dict(files)
         self.unreachable = dict(unreachable or {})
+        self.gated = dict(gated or {})
         self.requests = []
+        self.reads = 0
 
     @staticmethod
     def _key(path):
@@ -110,7 +115,26 @@ class FakeHub:
         self._reach(key)
         if key not in self.files:
             raise FileNotFoundError(key)
-        return io.BytesIO(self.files[key])
+        stream = io.BytesIO(self.files[key])
+        for root, error in self.gated.items():
+            if key.startswith(root + "/"):
+                stream = _Refusing(self, error)
+        return stream
+
+
+class _Refusing(io.BytesIO):
+    """A file that was opened, and whose bytes the Hub refuses to send."""
+
+    def __init__(self, hub, error):
+        super().__init__(b"")
+        self.hub = hub
+        self.error = error
+
+    def _refuse(self, *args, **kwargs):
+        self.hub.reads += 1
+        raise self.error
+
+    read = readinto = read1 = readline = _refuse
 
 
 def _client(hub=None, queue_size=1000, **kwargs):
@@ -445,14 +469,70 @@ def test_a_rejected_token_is_an_access_error(logged_in):
     assert c._hf_access_error(DATASET, FileNotFoundError("a missing file")) is None
 
 
-def test_a_private_document_is_reported_with_the_hint(logged_out, tmp_path):
+def test_a_private_document_stops_the_run(logged_out, tmp_path):
     """A document given by its path is not looked up: opening it tells."""
     hub = FakeHub(PAPERS, unreachable={"datasets/acme/papers": _hub_error(hub_errors.RepositoryNotFoundError)})
     c = _client(hub)
     with patch.object(GrobidClient, "post", side_effect=_fake_post) as post:
-        c.process("processFulltextDocument", f"{DATASET}/2020/a.pdf", output=str(tmp_path / "out"))
+        with pytest.raises(HubAccessError, match="hf auth login"):
+            c.process("processFulltextDocument", f"{DATASET}/2020/a.pdf", output=str(tmp_path / "out"))
     post.assert_not_called()
-    assert "Failed to fetch" in _errors(c) and "hf auth login" in _errors(c)
+
+
+def _gated(files=PAPERS, status=401):
+    return FakeHub(files, gated={"datasets/acme/papers": _hub_error(hub_errors.GatedRepoError, status=status)})
+
+
+def test_a_gated_dataset_is_listed_by_anyone():
+    c = _client(_gated())
+    assert len(c._resolve_input_paths(f"{DATASET}/2021")) == 2
+
+
+def test_a_gated_dataset_read_logged_out_stops_at_the_first_document(logged_out, tmp_path):
+    """Its files are refused one by one: the run says so once, not once per file."""
+    hub = _gated()
+    c = _client(hub)
+    with patch.object(GrobidClient, "post", side_effect=_fake_post) as post:
+        with pytest.raises(HubAccessError) as raised:
+            c.process("processFulltextDocument", DATASET, output=str(tmp_path / "out"))
+    post.assert_not_called()
+    assert hub.reads == 1
+    message = str(raised.value)
+    assert "is gated" in message and "Ask for access" in message
+    assert "hf auth login" in message and "--hf-token" in message
+    assert "Failed to fetch" not in _errors(c)
+
+
+def test_a_gated_dataset_the_account_has_no_access_to_says_so(logged_in, tmp_path):
+    c = _client(_gated(status=403))
+    with pytest.raises(HubAccessError) as raised:
+        c.process("processFulltextDocument", DATASET, output=str(tmp_path / "out"))
+    assert "has not been given access" in str(raised.value)
+    assert "hf auth login" not in str(raised.value)
+
+
+def test_gated_citation_lists_stop_the_run(logged_out, tmp_path):
+    c = _client(_gated({"datasets/acme/papers/refs/one.txt": b"A. Author. 2020.\n"}))
+    with pytest.raises(HubAccessError, match="is gated"):
+        c.process("processCitationList", f"{DATASET}/refs", output=str(tmp_path / "out"))
+    assert not (tmp_path / "out").exists() or _tei(tmp_path / "out") == []
+
+
+def test_a_gated_zip_stops_the_run(logged_out, tmp_path):
+    """zipfile turns the refusal into "File is not a zip file": the cause is still told."""
+    c = _client(_gated({"datasets/acme/papers/batch.zip": _zip_bytes({"1.pdf": b"%PDF"})}))
+    with pytest.raises(HubAccessError, match="is gated"):
+        c.process("processFulltextDocument", f"{DATASET}/batch.zip", output=str(tmp_path / "out"))
+
+
+def test_a_document_that_fails_for_another_reason_does_not_stop_the_others(logged_in, tmp_path):
+    hub = FakeHub(PAPERS, gated={"datasets/acme/papers/2020": _hub_error(hub_errors.HfHubHTTPError, status=500)})
+    c = _client(hub)
+    out = tmp_path / "out"
+    with patch.object(GrobidClient, "post", side_effect=_fake_post):
+        c.process("processFulltextDocument", DATASET, output=str(out))
+    assert _tei(out) == ["2021/a.grobid.tei.xml", "2021/deep/c.grobid.tei.xml"]
+    assert "Failed to fetch hf://datasets/acme/papers/2020/a.pdf" in _errors(c)
 
 
 def test_a_private_zip_stops_the_run(logged_out, tmp_path):
