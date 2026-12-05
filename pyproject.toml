@@ -3,7 +3,7 @@ requires = ["setuptools", "setuptools-scm"]
 build-backend = "setuptools.build_meta"
 
 [tool.bumpversion]
-current_version = "0.1.5"
+current_version = "0.2.2"
 commit = "true"
 tag = "true"
 tag_name = "v{new_version}"
@@ -20,8 +20,31 @@ maintainers = [
 ]
 description = "Simple python client for GROBID REST services"
 readme = "Readme.md"
+requires-python = ">=3.10"
 
 dynamic = ['version', "dependencies"]
+
+[project.optional-dependencies]
+# Streaming inputs directly from S3 (s3:// URIs/prefixes). smart_open provides
+# a seekable, range-streamed reader so remote zips are never fully downloaded.
+s3 = ["smart_open[s3]>=6.0", "boto3"]
+# Reading inputs from Hugging Face datasets and buckets (hf:// URIs).
+# 1.5.0 is the first release that knows about buckets.
+hf = ["huggingface_hub>=1.5.0"]
+# Everything the test-suite needs (moto mocks S3 for tests/test_s3.py, which
+# is skipped without it). `pip install -e .[dev]` as the Readme says.
+dev = [
+    "pytest",
+    "pytest-cov",
+    "pytest-mock",
+    "mypy",
+    "flake8",
+    "moto[s3]>=4.0",
+    "smart_open[s3]>=6.0",
+    "boto3",
+    # tests/test_hf.py is skipped without it
+    "huggingface_hub>=1.5.0",
+]
 
 [tool.setuptools.dynamic]
 dependencies = {file = ["requirements.txt"]}

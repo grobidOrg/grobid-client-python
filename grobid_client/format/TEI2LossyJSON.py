@@ -18,15 +18,12 @@ from typing import Any, Dict, Union, BinaryIO, Iterator
 
 import dateparser
 from bs4 import BeautifulSoup, Tag
+from bs4.element import CData, PreformattedString
 
-# Configure module-level logger
+# Module-level logger. Handlers and levels are the application's business:
+# configuring the root logger at import time would override the logging
+# set up by whoever imports this module (the format CLIs included).
 logger: logging.Logger = logging.getLogger(__name__)
-logger.propagate = False  # Prevent propagation to avoid duplicate logs
-
-# Only configure basic logging if nothing is set up yet
-if not logger.handlers and not logging.getLogger().handlers:
-    # Basic configuration if not already configured by the application
-    logging.basicConfig(level=logging.INFO)
 
 
 class TEI2LossyJSONConverter:
@@ -141,18 +138,22 @@ class TEI2LossyJSONConverter:
                     if abstract_node:
                         abstract_paragraph_nodes = abstract_node.find_all("p")
                         if passage_level == "sentence":
+                            # A paragraph GROBID did not segment (no <s>) is
+                            # kept whole rather than dropped as an empty list
                             biblio_structure["abstract"] = [
                                 [
                                     {
                                         "id": sentence.get("xml:id") if sentence.has_attr("xml:id") else id,
-                                        "text": sentence.text,
+                                        # the same whitespace normalisation the
+                                        # ref offsets are computed against
+                                        "text": _normalise_passage_text(sentence.get_text()),
                                         "coords": [
                                             box_to_dict(coord.split(","))
                                             for coord in sentence['coords'].split(";")
                                         ] if sentence.has_attr("coords") else [],
                                         "refs": get_refs_with_offsets(sentence)
                                     }
-                                    for id, sentence in enumerate(paragraph.find_all("s"))
+                                    for id, sentence in enumerate(paragraph.find_all("s") or [paragraph])
                                 ]
                                 for paragraph in abstract_paragraph_nodes
                             ]
@@ -160,7 +161,7 @@ class TEI2LossyJSONConverter:
                             biblio_structure["abstract"] = [
                                 {
                                     "id": id,
-                                    "text": paragraph.text,
+                                    "text": _normalise_passage_text(paragraph.get_text()),
                                     "coords": [
                                         box_to_dict(coord.split(","))
                                         for coord in paragraph['coords'].split(";")
@@ -221,7 +222,7 @@ class TEI2LossyJSONConverter:
                     # Extract references from listBibl with comprehensive processing
                     list_bibl = soup.find("listBibl")
                     if list_bibl:
-                        for i, bibl_struct in enumerate(list_bibl.find_all("biblStruct"), 1):
+                        for i, bibl_struct in enumerate(list_bibl.find_all("biblStruct")):
                             ref_data = self._extract_comprehensive_reference_data(bibl_struct, i)
                             if ref_data:
                                 references_structure.append(ref_data)
@@ -235,10 +236,12 @@ class TEI2LossyJSONConverter:
         """
 
         citation_data = OrderedDict()
-        citation_data['id'] = f"b{index}"
-
-        # Extract reference identifier if present
+        # The id is the TEI xml:id (b0, b1, ...), which is what the in-text
+        # <ref target="#bN"> values point at, so consumers can resolve
+        # refs[].target against references[].id. GROBID numbers from 0; the
+        # position is only a fallback for an entry without an xml:id.
         xml_id = bibl_struct.get('{http://www.w3.org/XML/1998/namespace}id') or bibl_struct.get('xml:id')
+        citation_data['id'] = xml_id if xml_id else f"b{index}"
         if xml_id:
             citation_data['target'] = xml_id
 
@@ -345,9 +348,10 @@ class TEI2LossyJSONConverter:
                     contributor_info['role'] = contributor_element.name
                     contributor_list.append(contributor_info)
 
-        # 4. Process top-level identifiers within biblStruct
-        top_level_identifiers = bibl_struct.find_all("idno")
-        for identifier_element in top_level_identifiers:
+        # 4. Process identifiers that sit directly on the biblStruct. Those
+        # inside <analytic> and <monogr> were collected above; a recursive
+        # search here would record each of them a second time.
+        for identifier_element in bibl_struct.find_all("idno", recursive=False):
             self._process_identifier_element(identifier_element, identifier_collection, 'biblstruct')
 
         # 5. Process notes and supplementary information
@@ -363,9 +367,9 @@ class TEI2LossyJSONConverter:
                 else:
                     supplementary_info.append(note_content)
 
-        # 6. Process pointer elements at biblStruct level
-        biblstruct_pointers = bibl_struct.find_all("ptr")
-        for pointer_element in biblstruct_pointers:
+        # 6. Process pointer elements that sit directly on the biblStruct
+        # (the ones under <analytic>/<monogr> were collected above)
+        for pointer_element in bibl_struct.find_all("ptr", recursive=False):
             self._process_pointer_element(pointer_element, link_references)
 
         # 7. Compile extracted information into final citation structure
@@ -435,7 +439,7 @@ class TEI2LossyJSONConverter:
     def _process_pointer_element(self, pointer_element: Tag, link_references: list[str]) -> None:
         """Process pointer elements that contain external links."""
         pointer_target = pointer_element.get("target", "").strip()
-        if pointer_target:
+        if pointer_target and pointer_target not in link_references:
             link_references.append(pointer_target)
 
     def _process_imprint_details(self, imprint_element: Tag, publication_metadata: dict[str, Any]) -> None:
@@ -549,17 +553,13 @@ class TEI2LossyJSONConverter:
                 citation_data['urls'] = links
 
     def _validate_citation_content(self, citation_data: dict[str, Any]) -> bool:
-        """Validate that the citation contains meaningful information."""
-        # Check for essential bibliographic elements
-        essential_elements = ['title', 'authors', 'journal', 'doi', 'isbn', 'issn', 'pmc', 'pmid']
+        """Validate that the citation carries any information beyond its id.
 
-        # Check if any essential element is present
-        has_essential = any(citation_data.get(element) for element in essential_elements)
-
-        # Check for fallback elements
-        has_fallback = any(citation_data.get(element) for element in ['raw_reference', 'reference_text'])
-
-        return has_essential or has_fallback
+        A shortlist of "essential" fields used to decide this, which dropped
+        entries GROBID describes with an arXiv id, a URL, editors or a date
+        only, and left the in-text references pointing at them dangling.
+        """
+        return any(value for key, value in citation_data.items() if key not in ('id', 'target'))
 
     def _extract_person_data(self, person_element: Tag) -> dict[str, Any] | None:
         """
@@ -673,12 +673,9 @@ class TEI2LossyJSONConverter:
 
                 # Check if this is a header-only div (no content, no nested divs)
                 # If so, capture its header as context for subsequent divs
-                head = div.find("head")
-                direct_p_nodes = [c for c in div.children if hasattr(c, 'name') and c.name == "p"]
-                direct_formula_nodes = [c for c in div.children if hasattr(c, 'name') and c.name == "formula"]
-                nested_divs = [c for c in div.children if hasattr(c, 'name') and (c.name == "div" or (c.name and c.name.endswith(":div")))]
-                has_direct_content = len(direct_p_nodes) > 0 or len(direct_formula_nodes) > 0
-                
+                head = div.find("head", recursive=False)
+                nested_divs, has_direct_content = self._div_shape(div)
+
                 if head and not has_direct_content and len(nested_divs) == 0:
                     # This is a header-only div with no nested content
                     # Capture the header for the next div
@@ -699,33 +696,31 @@ class TEI2LossyJSONConverter:
         Supports nested divs for complex back sections like annex with multiple subsections.
         Also handles formula elements that are direct children of divs.
         """
-        head = div.find("head")
-        p_nodes = div.find_all("p")
+        # The div's own heading only: a recursive find would take a nested
+        # div's heading for the heading of the paragraphs around it
+        head = div.find("head", recursive=False)
         head_section = None
         current_head_paragraph = None
 
-        # Check if this div has nested divs first (handle namespace variants)
-        nested_divs = []
-        for child in div.children:
-            if hasattr(child, 'name') and child.name:
-                # Handle both namespaced and non-namespaced divs
-                if child.name == "div" or child.name.endswith(":div"):
-                    nested_divs.append(child)
-
-        # Count only direct child paragraphs and formulas, not those in nested divs
-        direct_p_nodes = [child for child in div.children if hasattr(child, 'name') and child.name == "p"]
-        direct_formula_nodes = [child for child in div.children if hasattr(child, 'name') and child.name == "formula"]
-        has_direct_content = len(direct_p_nodes) > 0 or len(direct_formula_nodes) > 0
+        nested_divs, has_direct_content = self._div_shape(div)
 
         if len(nested_divs) > 0 and not has_direct_content:
-            # This is a container div - process each nested div independently
+            # This is a container div - process each nested div independently.
+            # A nested div that only carries a heading (no paragraphs, no divs)
+            # lends it to the next sibling, as top-level divs do.
+            carried_head = None
             for nested_div in nested_divs:
                 # Skip references divs
                 if nested_div.get("type") == "references":
                     continue
-                # Pass None as head_paragraph to ensure nested divs use their own headers
-                for passage in self._process_div_with_nested_content(nested_div, passage_level, None):
+                nested_head = nested_div.find("head", recursive=False)
+                nested_nested, nested_has_content = self._div_shape(nested_div)
+                if nested_head and not nested_has_content and not nested_nested:
+                    carried_head = self._clean_text(nested_head.get_text())
+                    continue
+                for passage in self._process_div_with_nested_content(nested_div, passage_level, carried_head):
                     yield passage
+                carried_head = None
             return  # Don't process this div further
 
         # Determine the section header and content type for divs with content
@@ -757,16 +752,27 @@ class TEI2LossyJSONConverter:
                     # Generic handling - capitalize and format
                     head_section = div_type.replace("_", " ").title()
 
-        # Process direct children (paragraphs and formulas) in document order
+        # Process direct children (paragraphs, formulas and nested divs) in
+        # document order
         for child in div.children:
             if not hasattr(child, 'name') or not child.name:
                 continue
 
-            if child.name == "p":
+            if child.name == "div" or child.name.endswith(":div"):
+                # A div mixing paragraphs and sub-divs: the sub-div is a
+                # section of its own, with its own heading
+                if child.get("type") == "references":
+                    continue
+                for passage in self._process_div_with_nested_content(child, passage_level, None):
+                    yield passage
+
+            elif child.name == "p":
                 paragraph_id = get_random_id(prefix="p_")
 
-                if passage_level == "sentence":
-                    for id_s, sentence in enumerate(child.find_all("s")):
+                # A paragraph GROBID did not segment (no <s>) is yielded whole
+                sentences = child.find_all("s") if passage_level == "sentence" else []
+                if sentences:
+                    for id_s, sentence in enumerate(sentences):
                         struct = get_formatted_passage(current_head_paragraph or head_paragraph, head_section, paragraph_id, sentence)
                         if self.validate_refs:
                             for ref in struct['refs']:
@@ -811,9 +817,20 @@ class TEI2LossyJSONConverter:
                     
                     yield formula_passage
 
-        # Update head_paragraph for potential next div
-        if current_head_paragraph is not None:
-            head_paragraph = current_head_paragraph
+    @staticmethod
+    def _div_shape(div: Tag) -> tuple[list[Tag], bool]:
+        """Return (direct nested divs, whether the div has direct paragraphs/formulas)."""
+        nested_divs = []
+        has_direct_content = False
+        for child in div.children:
+            name = getattr(child, 'name', None)
+            if not name:
+                continue
+            if name == "div" or name.endswith(":div"):
+                nested_divs.append(child)
+            elif name in ("p", "formula"):
+                has_direct_content = True
+        return nested_divs, has_direct_content
 
     def process_directory(self, directory: Union[str, Path], pattern: str = "*.tei.xml", parallel: bool = True, workers: int | None = None) -> Iterator[Dict]:
         """Process a directory of TEI files and yield converted documents.
@@ -830,7 +847,7 @@ class TEI2LossyJSONConverter:
         # Use processes for CPU-bound parsing when many files are available
         workers = workers or min(32, (os.cpu_count() or 1))
         with ProcessPoolExecutor(max_workers=workers) as ex:
-            futures = {ex.submit(_convert_file_worker, str(f)): f for f in files}
+            futures = {ex.submit(_convert_file_worker, str(f), self.validate_refs): f for f in files}
             for fut in as_completed(futures):
                 f = futures[fut]
                 try:
@@ -841,25 +858,24 @@ class TEI2LossyJSONConverter:
                 yield {"path": f, "document": doc}
 
 
-def _convert_file_worker(path: str) -> Any:
-    """Worker used by ProcessPoolExecutor. Imports inside function to avoid pickling issues."""
-    from bs4 import BeautifulSoup
-    # Reuse existing top-level helpers from this module by importing here
-    with open(path, 'r') as f:
-        content = f.read()
-    soup = BeautifulSoup(content, 'xml')
-    converter = TEI2LossyJSONConverter()
-    return converter.convert_tei_file(path, stream=False)
+def _convert_file_worker(path: str, validate_refs: bool = True) -> Any:
+    """Worker used by ProcessPoolExecutor: convert one file with the caller's settings."""
+    return TEI2LossyJSONConverter(validate_refs=validate_refs).convert_tei_file(path, stream=False)
 
 
 def box_to_dict(coord_list: list[str]) -> dict[str, float]:
-    """Convert coordinate list to dictionary format."""
-    if len(coord_list) >= 4:
+    """Convert one GROBID bounding box to a dictionary.
+
+    A GROBID ``coords`` attribute holds one or more boxes separated by ``;``,
+    each box being ``page,x,y,width,height`` (the page number comes first).
+    """
+    if len(coord_list) >= 5:
         return {
-            "x": float(coord_list[0]),
-            "y": float(coord_list[1]),
-            "width": float(coord_list[2]),
-            "height": float(coord_list[3])
+            "page": int(float(coord_list[0])),
+            "x": float(coord_list[1]),
+            "y": float(coord_list[2]),
+            "width": float(coord_list[3]),
+            "height": float(coord_list[4])
         }
     return {}
 
@@ -869,103 +885,148 @@ def get_random_id(prefix: str = "") -> str:
     return f"{prefix}{uuid.uuid4().hex[:8]}"
 
 
-def get_refs_with_offsets(element: Tag) -> list[dict[str, Any]]:
-    """Extract references with their text offsets from an element."""
-    refs: list[dict[str, Any]] = []
+def get_refs_with_offsets(element):
+    """Extract references with their text offsets from an element.
+    
+    Uses a deterministic character-level index map from raw to cleaned text,
+    so offsets are always exact — no fuzzy search needed.
+    """
+    refs = []
 
-    # Apply the same text cleaning as get_formatted_passage
-    def _clean_text(text: str) -> str:
+    def _clean_text(text):
         if not text:
             return ""
         text = re.sub(r'\s+', ' ', text.strip())
-        text = html.unescape(text)
+        # DO NOT call html.unescape(text). BeautifulSoup get_text() already unescapes 
+        # standard XML entities. Calling html.unescape causes aggressive conversion of 
+        # malformed text (e.g., "&ltniss" without semicolon -> "<niss"), which shrinks 
+        # the string and silently breaks all subsequent offsets.
         return text
 
-    # Now extract references with offsets based on the cleaned text
-    def traverse_and_collect(node: Any, current_pos: int = 0) -> tuple[str, int]:
+    def _build_clean_map(raw_text):
+        """Build cleaned text and a mapping array: raw_map[raw_idx] -> cleaned_idx.
+        
+        Mimics the exact same cleaning as _clean_text:
+          1. strip leading/trailing whitespace
+          2. collapse internal whitespace runs to single space
+        (html.unescape is applied afterwards to the final string)
         """
-        Recursively traverse the DOM tree, building cleaned text content and tracking exact positions.
-        Returns tuple: (text_content, next_position)
-        """
+        n = len(raw_text)
+        raw_map = [0] * (n + 1)
+
+        # Find boundaries for strip()
+        left = 0
+        while left < n and raw_text[left].isspace():
+            left += 1
+        right = n - 1
+        while right >= 0 and raw_text[right].isspace():
+            right -= 1
+
+        if left > right:
+            return "", raw_map
+
+        out_chars = []
+        ci = 0       # current index in cleaned text
+        in_ws = False
+
+        for i in range(n):
+            if i < left or i > right:
+                raw_map[i] = ci
+                continue
+            ch = raw_text[i]
+            if ch.isspace():
+                if not in_ws:
+                    out_chars.append(' ')
+                    raw_map[i] = ci
+                    ci += 1
+                    in_ws = True
+                else:
+                    raw_map[i] = ci
+            else:
+                out_chars.append(ch)
+                raw_map[i] = ci
+                ci += 1
+                in_ws = False
+
+        raw_map[n] = ci
+        return "".join(out_chars), raw_map
+
+    def traverse(node, pos=0):
+        """Walk the DOM tree in document order, collecting raw text positions for refs."""
         if hasattr(node, 'name') and node.name:
-            # This is an element node
             if node.name == "ref" and node.get("type") == "bibr":
-                # Found a reference - get its cleaned text and record its exact position
-                ref_text = _clean_text(node.get_text())
-                if ref_text:  # Only record non-empty references
+                ref_text = node.get_text()
+                if ref_text.strip():
                     refs.append({
                         "type": node.get("type", ""),
                         "target": node.get("target", ""),
-                        "text": ref_text,
-                        "offset_start": current_pos,
-                        "offset_end": current_pos + len(ref_text)
+                        "raw_text": ref_text,
+                        "raw_start": pos,
+                        "raw_end": pos + len(ref_text),
                     })
-                # Return the cleaned reference text and advance position
-                return ref_text, current_pos + len(ref_text)
+                return ref_text, pos + len(ref_text)
             else:
-                # Process children in document order and accumulate their cleaned text
-                text_parts = []
-                pos = current_pos
+                parts = []
                 for child in node.children:
-                    child_text, new_pos = traverse_and_collect(child, pos)
+                    child_text, pos = traverse(child, pos)
                     if child_text is not None:
-                        text_parts.append(child_text)
-                    pos = new_pos
-                return "".join(text_parts), pos
+                        parts.append(child_text)
+                return "".join(parts), pos
+        elif isinstance(node, PreformattedString) and not isinstance(node, CData):
+            # Comments, processing instructions and declarations are not
+            # part of get_text(), which gives the passage its text: counting
+            # them here would shift every offset after them
+            return "", pos
         else:
-            # This is a text node (NavigableString) - be more careful with cleaning
-            text_content = str(node)
+            s = str(node)
+            return s, pos + len(s)
 
-            # For text nodes, we need to be more careful about whitespace
-            # Only apply the full cleaning at the end for the complete text
-            return text_content, current_pos + len(text_content)
+    # 1. Collect raw text and raw ref positions
+    raw_text, _ = traverse(element, 0)
 
-    # Build raw text with accurate positions first
-    raw_text, _ = traverse_and_collect(element, 0)
+    # 2. Build the index map
+    cleaned, raw_map = _build_clean_map(raw_text)
 
-    # Now apply the same cleaning as get_formatted_passage to the complete text
-    final_text = _clean_text(raw_text)
-
-    # Adjust all reference offsets to match the cleaned text
-    final_refs: list[dict[str, Any]] = []
+    # 3. Map each ref's raw offsets to cleaned offsets (deterministic, no search)
+    final_refs = []
     for ref in refs:
-        # Find the reference text in the cleaned text to get correct offsets
-        ref_text = ref['text']
+        mapped_start = raw_map[ref["raw_start"]]
+        mapped_end   = raw_map[ref["raw_end"]]
+        
+        # Extract the text directly from the cleaned string using the precise offsets.
+        # This absolutely guarantees that struct['text'][start:end] == ref['text'].
+        exact_text = cleaned[mapped_start:mapped_end]
 
-        # The reference text was also cleaned, so we need to find it in the final cleaned text
-        # We can search around the original position to find the correct occurrence
-        search_start = max(0, ref['offset_start'] - 10)  # Look a bit before the original position
-        search_end = min(len(final_text), ref['offset_end'] + 10)  # Look a bit after
-        search_area = final_text[search_start:search_end]
+        # Sometimes a ref is entirely whitespace and gets collapsed to empty string
+        if not exact_text.strip():
+            continue
 
-        # Find the reference in the search area
-        relative_pos = search_area.find(ref_text)
-        if relative_pos != -1:
-            final_start = search_start + relative_pos
-            final_end = final_start + len(ref_text)
-
-            final_refs.append({
-                "type": ref["type"],
-                "target": ref["target"],
-                "text": ref_text,
-                "offset_start": final_start,
-                "offset_end": final_end
-            })
+        final_refs.append({
+            "type": ref["type"],
+            "target": ref["target"],
+            "text": exact_text,
+            "offset_start": mapped_start,
+            "offset_end": mapped_end,
+        })
 
     return final_refs
 
 
+def _normalise_passage_text(text: str) -> str:
+    """Collapse whitespace runs and strip: the text that ref offsets index into.
+
+    get_refs_with_offsets maps its offsets onto exactly this normalisation, so
+    every passage carrying refs must have its text built with it.
+    """
+    if not text:
+        return ""
+    # DO NOT call html.unescape(text) here, to maintain parity and prevent offset corruption.
+    return re.sub(r'\s+', ' ', text.strip())
+
+
 def get_formatted_passage(head_paragraph: str | None, head_section: str | None, paragraph_id: str, element: Tag) -> dict[str, Any]:
     """Format a passage (paragraph or sentence) with metadata and references."""
-    # Import the clean_text method
-    def _clean_text_local(text: str) -> str:
-        if not text:
-            return ""
-        text = re.sub(r'\s+', ' ', text.strip())
-        text = html.unescape(text)
-        return text
-
-    text = _clean_text_local(element.get_text())
+    text = _normalise_passage_text(element.get_text())
     refs = get_refs_with_offsets(element)
 
     passage = {
@@ -1060,3 +1121,4 @@ def xml_table_to_json(table_element: Tag | None) -> dict[str, Any] | None:
 def convert_tei_file(tei_file: Union[str, Path, BinaryIO], stream: bool = False) -> Any:
     converter = TEI2LossyJSONConverter()
     return converter.convert_tei_file(tei_file, stream=stream)
+

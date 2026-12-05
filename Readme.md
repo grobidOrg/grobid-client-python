@@ -34,10 +34,14 @@ concurrent processing capabilities for PDF documents, reference strings, and pat
 - **JSON Output**: Convert TEI XML output to structured JSON format with CORD-19-like structure
 - **Markdown Output**: Convert TEI XML output to clean Markdown format with structured sections
 - **Type Hints**: Ships inline type annotations and a `py.typed` marker (PEP 561) for static type checking
+- **Archive Streaming**: Process files directly from `.zip`/`.tar`/`.tar.gz` archives without fully decompressing them
+- **S3 Streaming**: Read PDFs and zips straight from `s3://` (range-streamed, no full download) with the optional `[s3]` extra
+- **Hugging Face Inputs**: Read PDFs and zips straight from a dataset or a bucket (`hf://datasets/...`, `hf://buckets/...`) with the optional `[hf]` extra
+- **In-Memory Documents**: Send PDFs held as bytes straight to GROBID, without writing them to disk first
 
 ## 📋 Prerequisites
 
-- **Python**: 3.8 - 3.13 (tested versions)
+- **Python**: 3.10 - 3.15 (tested versions)
 - **GROBID Server**: A running GROBID service instance
     - Local installation: [GROBID Documentation](http://grobid.readthedocs.io/)
     - Docker: `docker run -t --rm -p 8070:8070 lfoppiano/grobid:0.8.2`
@@ -58,6 +62,12 @@ Choose one of the following installation methods:
 
 ```bash
 pip install grobid-client-python
+
+# to stream inputs directly from S3 (s3:// URIs), install the optional 's3' extra:
+pip install "grobid-client-python[s3]"
+
+# to read inputs from Hugging Face datasets and buckets (hf:// URIs), install the optional 'hf' extra:
+pip install "grobid-client-python[hf]"
 ```
 
 ### Development Version
@@ -121,15 +131,18 @@ grobid_client [OPTIONS] SERVICE
 
 #### Common Options
 
-| Option      | Description              | Default                 |
-|-------------|--------------------------|-------------------------|
-| `--input`   | Input directory path     | Required                |
-| `--output`  | Output directory path    | Same as input           |
-| `--server`  | GROBID server URL        | `http://localhost:8070` |
-| `--n`       | Concurrency level        | 10                      |
-| `--config`  | Config file path         | Optional                |
-| `--force`   | Overwrite existing files | False                   |
-| `--verbose` | Enable verbose logging   | False                   |
+| Option          | Description                                                                 | Default                 |
+|-----------------|-----------------------------------------------------------------------------|-------------------------|
+| `--input`       | Input: a directory, a file, an archive, a glob pattern, an `s3://` or a `hf://` URI | One of `--input`/`--input-list` |
+| `--input-list`  | Text file with one input per line (`#` comments allowed); combinable with `--input` | One of `--input`/`--input-list` |
+| `--output`      | Output directory path (the input tree is mirrored under it)                 | Same as input           |
+| `--server`      | GROBID server URL                                 | `http://localhost:8070` |
+| `--n`           | Concurrency level                                 | 10                      |
+| `--config`      | Config file path                                  | Optional                |
+| `--force`       | Overwrite existing files                          | False                   |
+| `--skip_errors` | Also skip documents that failed in a previous run | False                   |
+| `--verbose`     | Enable verbose logging                            | False                   |
+| `--hf-token`    | Hugging Face token for private or gated `hf://` inputs | `HF_TOKEN`, then `hf auth login` |
 
 #### Processing Options
 
@@ -145,9 +158,6 @@ grobid_client [OPTIONS] SERVICE
 | `--flavor`                   | Processing flavor for fulltext extraction |
 | `--json`                     | Convert TEI output to JSON format         |
 | `--markdown`                 | Convert TEI output to Markdown format     |
-| `--typed_area`               | Enable sending typed-area layout JSON to GROBID |
-| `--typed_areas_dir`          | Directory of pre-computed JSON files      |
-| `--typed_area_server`        | URL of the PaddlePaddle server            |
 
 
 #### Examples
@@ -171,21 +181,68 @@ grobid_client --server https://grobid.example.com --input ~/citations.txt proces
 # Force reprocessing with sentence segmentation and JSON output
 grobid_client --input ~/docs --force --segment_sentences --json processFulltextDocument
 
-# Typed Area Processing (with PaddlePaddle server)
-# The client will fetch JSON from the paddle server and send it to Grobid
-grobid_client --input ~/pdfs --output ~/results --typed_area --typed_area_server h  processFulltextDocument
+# Resume an interrupted run without retrying the documents that already failed
+grobid_client --input ~/docs --output ~/results --skip_errors processFulltextDocument
 
-# Typed Area Processing (with pre-computed offline JSON files)
-grobid_client --input ~/pdfs --output ~/results --typed_area --typed_areas_dir ~/precomputed_jsons processFulltextDocument
+# Process PDFs directly from a zip or tar.gz archive (streamed, not fully decompressed)
+grobid_client --input ~/papers.zip --output ~/results processFulltextDocument
+grobid_client --input ~/papers.tar.gz --output ~/results processFulltextDocument
+
+# --input also accepts glob patterns (quote them so the shell does not expand them)
+grobid_client --input "~/papers/*.zip"    --output ~/results processFulltextDocument   # many archives
+grobid_client --input "~/data/**/*.pdf"   --output ~/results processFulltextDocument   # PDFs in subdirectories
 ```
 
-###  Worker and Concurrency (Typed Areas)
-When using the `--typed_area_server` flag, the Grobid client makes requests to *both* the PaddlePaddle server and the Grobid server. 
+> [!NOTE]
+> `--input` accepts a directory, a single file, an **archive**, or a **glob pattern**:
+> - **Directories** are processed recursively and the output mirrors the input tree: `~/pdfs/2023/a.pdf` →
+>   `~/results/2023/a.grobid.tei.xml` (subdirectories of `--output` are created as needed, and the JSON/Markdown
+>   outputs and error files sit next to each TEI file). Archives keep their internal paths the same way.
+>   When two inputs of one run would get the same output (`paper.pdf` and `paper.PDF`, or two archives that both
+>   hold `doc.pdf`), the first one met keeps the name and the other gets its extension or its archive's name added
+>   (`paper.pdf.grobid.tei.xml`, `doc.<archive name>.grobid.tei.xml`); a warning names both.
+> - **Archives** (`.zip`, `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`/`.tbz2`) are streamed: eligible entries are read into
+>   memory in chunks of `queue_size` and sent to GROBID straight from there — the archive is never fully decompressed and
+>   nothing but the results in `--output` ever touches the disk. If `--output` is omitted, results go to a directory named
+>   after the archive (e.g. `papers.zip` → `papers/`).
+> - **Glob patterns** (`paper.zip`, `paper*.zip`, `**/paper*.zip`, `**/*.pdf`, …) are expanded with `**` recursion; each
+>   match is handled by type (archive → streamed, directory → recursed, file → processed). Quote the pattern so your shell
+>   passes it through to the client unexpanded.
+> - **S3** (requires `pip install "grobid-client-python[s3]"`): pass an `s3://` object, prefix or glob. A remote zip is
+>   **range-streamed** (only its central directory and the entries are fetched — never the whole object); loose remote
+>   PDFs are fetched a batch at a time, directly into memory without being written to a local file first. Credentials use
+>   the standard AWS chain (env vars / `~/.aws` / IAM role).
+>   ```bash
+>   grobid_client --input "s3://my-bucket/papers/2021.zip"  --output ~/out processFulltextDocument   # one remote zip
+>   grobid_client --input "s3://my-bucket/pdfs/*.pdf"        --output ~/out processFulltextDocument   # loose PDFs
+>   grobid_client --input "s3://my-bucket/zips/"             --output ~/out processFulltextDocument   # every object under a prefix
+>   ```
+> - **Hugging Face** (requires `pip install "grobid-client-python[hf]"`): pass the `hf://` path of a file, a folder or
+>   a glob in a **dataset** (`hf://datasets/<user>/<dataset>/...`) or a **bucket** (`hf://buckets/<user>/<bucket>/...`)
+>   that holds the documents as files. A folder is read recursively and the output mirrors its tree; a dataset
+>   revision can follow its name (`<dataset>@v1.0`). As with S3, a remote zip is range-streamed and loose PDFs are
+>   fetched a batch at a time into memory. Only inputs are read from Hugging Face: `--output` is a local directory.
+>   ```bash
+>   grobid_client --input "hf://datasets/my-org/papers"            --output ~/out processFulltextDocument   # a whole dataset
+>   grobid_client --input "hf://datasets/my-org/papers/2021"       --output ~/out processFulltextDocument   # one folder
+>   grobid_client --input "hf://datasets/my-org/papers/**/*.pdf"   --output ~/out processFulltextDocument   # a glob
+>   grobid_client --input "hf://buckets/my-org/scans/batch-01.zip" --output ~/out processFulltextDocument   # a zip in a bucket
+>   ```
+>   A public dataset or bucket needs no account. For a **private or gated** one, log in once with `hf auth login`, or
+>   set the `HF_TOKEN` environment variable; `--hf-token` (`GrobidClient(hf_token=...)` in Python) passes a token
+>   explicitly, but ends up in the shell history. When the source cannot be read, the run stops and says so.
+>
+> A **manifest of paths** (local, glob, `s3://` or `hf://`, one per line, `#` comments allowed) can be processed together via
+> `--input-list paths.txt` (combinable with `--input`).
 
-- **Grobid Client Threads (`--n`)**: Controls how many PDFs are processed concurrently.
-- **PaddlePaddle Server Workers (`--workers`)**: Controls how many concurrent layout requests the PaddlePaddle server can handle. 
+> [!NOTE]
+> **Skipping already handled documents.** By default a re-run skips a document only when its TEI output already exists,
+> so documents that failed are sent to GROBID again. Since a failed document generally fails again unless something
+> changed, `--skip_errors` also skips the documents for which a previous run left an error file
+> (`<name>_<status>.txt`, e.g. `paper_500.txt`) next to the expected TEI output. Drop the flag (or use `--force`) to
+> retry them. Error files are kept in sync automatically: the marker is deleted once the document is processed
+> successfully, and replaced when the same document fails again with a different status code.
 
-**Recommendation:** Set the PaddlePaddle server `--workers` to match the grobid-client `--n` threads (e.g., `--n 4` on the client and `--workers 4` on the server). 
 ### Python Library
 
 #### Basic Usage
@@ -206,7 +263,7 @@ client = GrobidClient(config_path="./config.json")
 client.process(
     service="processFulltextDocument",
     input_path="/path/to/pdfs",
-    output_path="/path/to/output",
+    output="/path/to/output",
     n=20
 )
 ```
@@ -218,7 +275,7 @@ client.process(
 client.process(
     service="processFulltextDocument",
     input_path="/path/to/pdfs",
-    output_path="/path/to/output",
+    output="/path/to/output",
     n=10,
     generate_ids=True,
     consolidate_header=True,
@@ -230,7 +287,7 @@ client.process(
 client.process(
     service="processFulltextDocument",
     input_path="/path/to/pdfs",
-    output_path="/path/to/output",
+    output="/path/to/output",
     json_output=True
 )
 
@@ -238,8 +295,17 @@ client.process(
 client.process(
     service="processFulltextDocument",
     input_path="/path/to/pdfs",
-    output_path="/path/to/output",
+    output="/path/to/output",
     markdown_output=True
+)
+
+# Re-run without retrying the documents that failed before
+client.process(
+    service="processFulltextDocument",
+    input_path="/path/to/pdfs",
+    output="/path/to/output",
+    force=False,
+    skip_errors=True
 )
 
 ```python
@@ -247,9 +313,66 @@ client.process(
 client.process(
     service="processCitationList",
     input_path="/path/to/citations.txt",
-    output_path="/path/to/output"
+    output="/path/to/output"
 )
 ```
+
+#### Processing a PDF from memory
+
+A PDF that is already in memory - downloaded from an API, read from a database or an object store - can be sent
+directly, without writing it to a temporary file first. `process_pdf` takes either a path or the document itself, as
+`bytes` or as any binary stream, and returns the TEI as a string:
+
+```python
+import io
+import requests
+
+pdf = io.BytesIO(requests.get("https://example.org/paper.pdf").content)
+pdf.name = "paper.pdf"          # optional, see below
+
+name, status, tei = client.process_pdf(
+    service="processFulltextDocument",
+    pdf_file=pdf,
+    consolidate_header=True,
+    tei_coordinates=True
+)
+
+if status == 200:
+    print(tei)
+```
+
+There is no flag to say where the document comes from: the object itself says it. A document also carries its own name,
+taken from the `name` attribute that `open()` sets on files and that can be set on anything else, `io.BytesIO` included.
+The name identifies the document in the request sent to GROBID, in the logs, and as the first element of the result, so
+documents processed this way stay distinguishable. Bytes passed on their own have nothing to be named after and fall
+back to `document.pdf`.
+
+Several documents can be sent concurrently with `process_documents`, which runs them through the same thread pool the
+file-based processing uses:
+
+```python
+results = client.process_documents(
+    service="processFulltextDocument",
+    documents=[pdf1, pdf2, "/path/to/paper3.pdf"],
+    n=10                            # documents sent concurrently
+)
+
+for name, status, tei in results:
+    ...
+```
+
+Documents that do not name themselves are named `document-1.pdf`, `document-2.pdf`, ... after their position. Results
+come back **in the order the documents were given**, not in completion order, so they can be zipped back onto whatever
+the caller has them keyed by. A document that fails does not stop the others: its own entry carries the error status.
+
+Before an in-memory run starts (this includes archive, `s3://` and `hf://` streaming), the client asks the server's `/api/health`
+how many engines it actually has and logs a warning when the requested concurrency `n` exceeds them - the surplus
+requests would only queue on the server or bounce as 503 - and an info message when engines would sit idle. The check is
+advisory: a server without the endpoint (older GROBID) never blocks the run.
+
+> [!NOTE]
+> Both return the TEI instead of writing it to disk, so the caller decides what to do with it. Use `process()` for the
+> directory-oriented processing with resume and JSON/Markdown conversion.
 
 ### Standalone Conversion Tools
 
@@ -287,16 +410,21 @@ settings.
 ```json
 {
   "grobid_server": "http://localhost:8070",
-  "batch_size": 1000,
   "sleep_time": 5,
-  "timeout": 60,
+  "timeout": 180,
   "coordinates": [
+    "title",
     "persName",
+    "affiliation",
+    "orgName",
+    "formula",
     "figure",
     "ref",
     "biblStruct",
-    "formula",
-    "s"
+    "head",
+    "p",
+    "s",
+    "note"
   ]
 }
 ```
@@ -306,7 +434,7 @@ settings.
 | Parameter       | Description                                                                                                      | Default                 |
 |-----------------|------------------------------------------------------------------------------------------------------------------|-------------------------|
 | `grobid_server` | GROBID server URL                                                                                                | `http://localhost:8070` |
-| `batch_size`    | Thread pool size. **Tune carefully: a large batch size will result in the data being written less frequently**   | 1000                    |
+| `queue_size`    | Number of files queued per processing chunk. See [Choosing a queue size](#choosing-a-queue-size). | 1000 for local directories, 1.2 × `n` for archives, S3 and Hugging Face |
 | `sleep_time`    | Wait time when server is busy (seconds)                                                                          | 5                       |
 | `timeout`       | Client-side timeout (seconds)                                                                                    | 180                     |
 | `coordinates`   | XML elements for coordinate extraction                                                                           | See above               |
@@ -315,6 +443,25 @@ settings.
 > [!TIP]
 > Since version 0.0.12, the config file is optional. The client will use default localhost settings if no configuration
 > is provided.
+
+### Choosing a queue size
+
+`queue_size` controls how many files are grouped into one processing chunk. It is a memory knob, not a
+concurrency one: parallelism toward the GROBID server is set by `-n`, and each chunk is processed `n` files at a time.
+When `queue_size` is not set, the client picks a sensible default per input type (see the table above); set it
+explicitly only if you need to override that. A few guidelines:
+
+- **Never set it below `n`.** Effective parallelism is `min(n, queue_size)`: a queue smaller than the thread pool
+  leaves workers idle. A bit of headroom above `n` (the default streaming value is 1.2 × `n`) keeps the pool busy.
+- **Results are written as they complete.** Each output file lands on disk as soon as its document has been
+  processed, whatever the queue size, so an interrupted run only loses the documents that were in flight
+  (already-written results are skipped on re-run unless `--force` is used).
+- **Local PDF directories:** the queue holds only file paths (each file is opened when it is sent), so large values
+  are essentially free — the default is 1000. At the end of each chunk the pool waits for its slowest document, so a
+  large queue keeps the workers busy.
+- **Archives (zip/tar), S3 and Hugging Face:** each chunk is read or downloaded *into memory* before processing starts, so peak RAM
+  grows with `queue_size × average file size`. Keep it moderate — the 1.2 × `n` default is a safe floor; going up to
+  a few multiples of `n` (e.g. 2–5 ×) trades memory for slightly better throughput around chunk boundaries.
 
 > [!WARNING]
 > **Citation consolidation and the `timeout` setting.** When `--consolidate_citations` (or `consolidate_citations=True`)
@@ -391,6 +538,8 @@ The config file can include logging settings:
 ```
 
 **Note**: The `--verbose` command line flag always takes precedence over configuration file logging settings.
+Without `--verbose` the client never logs above `WARNING`: a `"level": "INFO"` in the config file is treated as
+`WARNING`, so that a run stays quiet unless detail is asked for on the command line. `DEBUG` is honoured as written.
 
 ## 🔬 Services
 
@@ -488,7 +637,7 @@ grobid_client --input pdfs/ --output results/ --json --tei_coordinates --segment
 client.process(
     service="processFulltextDocument",
     input_path="/path/to/pdfs",
-    output_path="/path/to/output",
+    output="/path/to/output",
     json_output=True
 )
 ```
@@ -569,7 +718,7 @@ grobid_client --input pdfs/ --output results/ --markdown --tei_coordinates --seg
 client.process(
     service="processFulltextDocument",
     input_path="/path/to/pdfs",
-    output_path="/path/to/output",
+    output="/path/to/output",
     markdown_output=True
 )
 ```
@@ -631,7 +780,7 @@ pytest -v
 
 - `tests/test_client.py` - Unit tests for the base API client
 - `tests/test_grobid_client.py` - Unit tests for the GROBID client
-- `tests/test_integration.py` - Integration tests with real GROBID server
+- `tests/test_integration.py` - Integration-style tests of the processing flow (the server is mocked; no GROBID instance is needed)
 - `tests/conftest.py` - Test configuration and fixtures
 
 ### Continuous Integration
@@ -640,7 +789,7 @@ Tests are automatically run via GitHub Actions on:
 
 - Push to main branch
 - Pull requests
-- Multiple Python versions (3.8-3.13)
+- Multiple Python versions (3.10-3.15)
 
 ## 📊 Performance
 
@@ -678,9 +827,6 @@ source venv/bin/activate  # On Windows: venv\Scripts\activate
 
 # Install in development mode with test dependencies
 pip install -e .[dev]
-
-# Install pre-commit hooks (optional)
-pre-commit install
 ```
 
 ### Creating a New Release

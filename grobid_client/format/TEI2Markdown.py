@@ -18,13 +18,12 @@ from pathlib import Path
 from typing import Any, List, Dict, Union, Optional, BinaryIO
 from bs4 import BeautifulSoup, NavigableString, Tag
 import logging
-import dateparser
+from datetime import datetime
 
-# Configure module-level logger
+# Module-level logger. Handlers and levels are the application's business:
+# configuring the root logger at import time would override the logging
+# set up by whoever imports this module (the format CLIs included).
 logger = logging.getLogger(__name__)
-if not logger.handlers:
-    # Basic configuration if not already configured by the application
-    logging.basicConfig(level=logging.INFO)
 
 
 class TEI2MarkdownConverter:
@@ -115,8 +114,16 @@ class TEI2MarkdownConverter:
             return None
 
     def _extract_title(self, soup: BeautifulSoup) -> Optional[str]:
-        """Extract document title from TEI."""
-        title_node = soup.find("title", attrs={"type": "main", "level": "a"})
+        """Extract document title from the TEI header.
+
+        Only the header is searched: bibliography entries also carry
+        <title level="a" type="main">, and a document without a header title
+        would otherwise be titled after its first reference.
+        """
+        tei_header = soup.find("teiHeader")
+        if not tei_header:
+            return None
+        title_node = tei_header.find("title", attrs={"type": "main", "level": "a"})
         if title_node:
             return title_node.get_text().strip()
         return None
@@ -166,19 +173,41 @@ class TEI2MarkdownConverter:
         return affiliations
 
     def _extract_publication_date(self, soup: BeautifulSoup) -> Optional[str]:
-        """Extract publication date from TEI."""
-        pub_date = soup.find("date", attrs={"type": "published"})
-        if pub_date:
-            iso_date = pub_date.attrs.get("when")
-            if iso_date:
-                try:
-                    parsed_date = dateparser.parse(iso_date)
-                    if parsed_date:
-                        return parsed_date.strftime("%B %d, %Y")
-                except Exception:
-                    pass
-                return iso_date
-        return None
+        """Extract the publication date from the TEI header.
+
+        Only the header is searched (references carry <date type="published">
+        too). The date is rendered at the precision GROBID gives it: a year
+        stays a year, a year-month becomes "May 2016", and only a full date
+        gets a day. A date parser would fill a missing month and day with
+        today's, inventing a day of publication.
+        """
+        tei_header = soup.find("teiHeader")
+        if not tei_header:
+            return None
+        pub_date = tei_header.find("date", attrs={"type": "published"})
+        if not pub_date:
+            return None
+        iso_date = (pub_date.attrs.get("when") or "").strip()
+        if not iso_date:
+            text = pub_date.get_text().strip()
+            return text or None
+        return self._format_iso_date(iso_date)
+
+    @staticmethod
+    def _format_iso_date(iso_date: str) -> str:
+        """Render an ISO 8601 date (YYYY, YYYY-MM or YYYY-MM-DD) for reading."""
+        match = re.fullmatch(r"(\d{4})(?:-(\d{2}))?(?:-(\d{2}))?(?:T.*)?", iso_date)
+        if not match:
+            return iso_date
+        year, month, day = match.groups()
+        try:
+            if month and day:
+                return datetime(int(year), int(month), int(day)).strftime("%B %d, %Y")
+            if month:
+                return datetime(int(year), int(month), 1).strftime("%B %Y")
+        except ValueError:
+            return iso_date
+        return year
 
     def _extract_abstract(self, soup: BeautifulSoup) -> str:
         """Extract abstract from TEI."""
@@ -209,10 +238,11 @@ class TEI2MarkdownConverter:
         if not body:
             return ""
         
-        # Process each div in the body
+        # Process each div in the body (nested ones included: find_all is
+        # recursive, so each div only renders its own heading and paragraphs)
         for div in body.find_all("div"):
             # Get section heading
-            head = div.find("head")
+            head = div.find("head", recursive=False)
             if head:
                 section_title = head.get_text().strip()
                 if section_title:
@@ -233,8 +263,43 @@ class TEI2MarkdownConverter:
                     formula_text = self._process_formula(child)
                     if formula_text.strip():
                         fulltext_sections.append(f"{formula_text}\n\n")
-        
+
+        # GROBID emits figures and tables as direct children of <body>, not
+        # inside paragraphs, so they are rendered after the sections.
+        figures = [self._process_figure(f) for f in body.find_all("figure")]
+        figures = [f for f in figures if f]
+        if figures:
+            fulltext_sections.append("### Figures and Tables\n\n")
+            fulltext_sections.extend(f"{f}\n\n" for f in figures)
+
         return "".join(fulltext_sections)
+
+    def _process_figure(self, figure: Tag) -> str:
+        """Render a <figure> (a figure or, with type="table", a table)."""
+        is_table = figure.get("type") == "table"
+        head = figure.find("head")
+        caption = head.get_text(" ", strip=True) if head else ""
+        if not caption:
+            label = figure.find("label")
+            kind = "Table" if is_table else "Figure"
+            caption = f"{kind} {label.get_text(strip=True)}" if label else kind
+        parts = [f"**{caption}**"]
+        fig_desc = figure.find("figDesc")
+        if fig_desc:
+            desc = " ".join(fig_desc.get_text(" ", strip=True).split())
+            if desc:
+                parts.append(f"*{desc}*")
+        table = figure.find("table") if is_table else None
+        if table is not None:
+            table_md = self._table_to_markdown(table)
+            if table_md:
+                parts.append(table_md)
+        note = figure.find("note")
+        if note:
+            note_text = " ".join(note.get_text(" ", strip=True).split())
+            if note_text:
+                parts.append(note_text)
+        return "\n\n".join(parts)
 
     def _extract_annex(self, soup: BeautifulSoup) -> str:
         """Extract annex content (everything in <back> except references and content that should be in body) from TEI."""
@@ -277,7 +342,7 @@ class TEI2MarkdownConverter:
     def _process_div_and_nested_divs(self, div: Tag, annex_sections: list[str]) -> None:
         """Process a div element and its nested div elements."""
         # Add section header if present for this div (avoid duplicates)
-        head = div.find("head")
+        head = div.find("head", recursive=False)
         if head and head.get_text().strip():
             header_text = f"### {head.get_text().strip()}\n\n"
             # Check if this header already exists to avoid duplication
@@ -387,19 +452,29 @@ class TEI2MarkdownConverter:
 
     def _table_to_markdown(self, table_element: Tag) -> str:
         """Convert a table element to simple markdown."""
-        markdown_lines = []
-        
-        # Process table rows
+        rows = []
         for row in table_element.find_all("row"):
-            cells = []
-            for cell in row.find_all("cell"):
-                cell_text = cell.get_text().strip()
-                cells.append(cell_text)
-            
+            # A cell is one line of a table row: collapse its line breaks and
+            # escape the pipes that would otherwise end the cell early
+            cells = [re.sub(r"\s+", " ", cell.get_text()).strip().replace("|", "\\|")
+                     for cell in row.find_all("cell")]
             if cells:
-                markdown_lines.append("| " + " | ".join(cells) + " |")
-        
-        return "\n".join(markdown_lines) if markdown_lines else ""
+                rows.append(cells)
+        if not rows:
+            return ""
+
+        # Every row gets as many cells as the widest one: renderers drop the
+        # cells of a row that go past the separator row's column count
+        width = max(len(cells) for cells in rows)
+        markdown_lines = []
+        for cells in rows:
+            cells = cells + [""] * (width - len(cells))
+            markdown_lines.append("| " + " | ".join(cells) + " |")
+            if len(markdown_lines) == 1:
+                # a separator after the first row makes it a Markdown table
+                markdown_lines.append("|" + "|".join([" --- "] * width) + "|")
+
+        return "\n".join(markdown_lines)
 
     def _format_reference(self, bibl_struct: Tag, ref_num: int) -> str:
         """
@@ -550,10 +625,13 @@ class TEI2MarkdownConverter:
 
     def _process_imprint_section(self, imprint: Tag, bib_data: dict[str, Any]) -> None:
         """Process the imprint section containing publication details."""
-        # Extract publication date
-        date = imprint.find("date")
+        # Extract publication date. GROBID often writes it as an attribute
+        # only (<date type="published" when="2019"/>), with no text.
+        date = imprint.find("date", attrs={"type": "published"}) or imprint.find("date")
         if date:
-            bib_data['year'] = self._extract_year(date.get_text().strip())
+            date_value = date.get("when") or date.get_text().strip()
+            if date_value:
+                bib_data['year'] = self._extract_year(date_value)
 
         # Extract publication details from biblScope elements
         for bibl_scope in imprint.find_all("biblScope"):
@@ -615,10 +693,12 @@ class TEI2MarkdownConverter:
         if monogr:
             identifier_sections.append(monogr)
 
-        # Extract identifiers from all sections
+        # Extract the identifiers that sit directly in each section: the
+        # biblStruct itself is one of the sections, so a recursive search on
+        # it would visit the analytic and monogr identifiers a second time
         for section in identifier_sections:
             if section:
-                idnos = section.find_all("idno")
+                idnos = section.find_all("idno", recursive=False)
                 for idno in idnos:
                     id_type = idno.get("type", "").lower()
                     id_value = idno.get_text().strip()
@@ -639,13 +719,13 @@ class TEI2MarkdownConverter:
         if monogr:
             url_sections.append(monogr)
 
-        # Extract URLs from all sections
+        # Extract URLs from all sections (direct children only, see above)
         for section in url_sections:
             if section:
-                ptrs = section.find_all("ptr")
+                ptrs = section.find_all("ptr", recursive=False)
                 for ptr in ptrs:
                     target = ptr.get("target")
-                    if target and target.strip():
+                    if target and target.strip() and target.strip() not in bib_data['urls']:
                         bib_data['urls'].append(target.strip())
 
     def _extract_year(self, date_text: str) -> str:
@@ -703,9 +783,11 @@ class TEI2MarkdownConverter:
         identifiers_and_links = []
 
         # Format DOI if present
+        doi_url = None
         if 'doi' in ref_data['identifiers']:
             doi = ref_data['identifiers']['doi']
-            identifiers_and_links.append(f"https://doi.org/{doi}")
+            doi_url = f"https://doi.org/{doi}"
+            identifiers_and_links.append(doi_url)
 
         # Format other identifiers
         for id_type, id_value in ref_data['identifiers'].items():
@@ -714,9 +796,15 @@ class TEI2MarkdownConverter:
                     identifiers_and_links.append(f"{id_type.upper()}: {id_value}")
                 elif id_type.lower() in ['isbn', 'issn']:
                     identifiers_and_links.append(f"{id_type.upper()}: {id_value}")
+                elif id_type.lower() == 'arxiv':
+                    arxiv_id = re.sub(r'^arxiv:\s*', '', id_value, flags=re.IGNORECASE)
+                    identifiers_and_links.append(f"[arXiv:{arxiv_id}](https://arxiv.org/abs/{arxiv_id})")
 
-        # Format URLs with display-friendly text
+        # Format URLs with display-friendly text. GROBID's <ptr> for a DOI
+        # is the same doi.org link already printed above: skip it.
         for url in ref_data['urls']:
+            if doi_url and url.rstrip('/').lower() == doi_url.lower():
+                continue
             if url.startswith(('http://', 'https://')):
                 # Extract domain for cleaner display
                 try:
