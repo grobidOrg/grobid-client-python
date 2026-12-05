@@ -578,7 +578,7 @@ def test_cli_hands_the_token_to_the_client(monkeypatch):
 @pytest.mark.parametrize("output", ["hf://datasets/acme/results", "s3://bucket/results"])
 def test_cli_refuses_a_remote_output(monkeypatch, tmp_path, output):
     monkeypatch.chdir(tmp_path)
-    code, client, constructor = _run_main(
+    code, _, constructor = _run_main(
         monkeypatch, "--input", DATASET, "--output", output, "processFulltextDocument")
     assert code == 1
     constructor.assert_not_called()
