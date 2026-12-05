@@ -36,6 +36,7 @@ concurrent processing capabilities for PDF documents, reference strings, and pat
 - **Type Hints**: Ships inline type annotations and a `py.typed` marker (PEP 561) for static type checking
 - **Archive Streaming**: Process files directly from `.zip`/`.tar`/`.tar.gz` archives without fully decompressing them
 - **S3 Streaming**: Read PDFs and zips straight from `s3://` (range-streamed, no full download) with the optional `[s3]` extra
+- **Hugging Face Inputs**: Read PDFs and zips straight from a dataset or a bucket (`hf://datasets/...`, `hf://buckets/...`) with the optional `[hf]` extra
 - **In-Memory Documents**: Send PDFs held as bytes straight to GROBID, without writing them to disk first
 
 ## 📋 Prerequisites
@@ -64,6 +65,9 @@ pip install grobid-client-python
 
 # to stream inputs directly from S3 (s3:// URIs), install the optional 's3' extra:
 pip install "grobid-client-python[s3]"
+
+# to read inputs from Hugging Face datasets and buckets (hf:// URIs), install the optional 'hf' extra (Python 3.9+):
+pip install "grobid-client-python[hf]"
 ```
 
 ### Development Version
@@ -129,7 +133,7 @@ grobid_client [OPTIONS] SERVICE
 
 | Option          | Description                                                                 | Default                 |
 |-----------------|-----------------------------------------------------------------------------|-------------------------|
-| `--input`       | Input: a directory, a file, an archive, a glob pattern or an `s3://` URI    | One of `--input`/`--input-list` |
+| `--input`       | Input: a directory, a file, an archive, a glob pattern, an `s3://` or a `hf://` URI | One of `--input`/`--input-list` |
 | `--input-list`  | Text file with one input per line (`#` comments allowed); combinable with `--input` | One of `--input`/`--input-list` |
 | `--output`      | Output directory path (the input tree is mirrored under it)                 | Same as input           |
 | `--server`      | GROBID server URL                                 | `http://localhost:8070` |
@@ -138,6 +142,7 @@ grobid_client [OPTIONS] SERVICE
 | `--force`       | Overwrite existing files                          | False                   |
 | `--skip_errors` | Also skip documents that failed in a previous run | False                   |
 | `--verbose`     | Enable verbose logging                            | False                   |
+| `--hf-token`    | Hugging Face token for private or gated `hf://` inputs | `HF_TOKEN`, then `hf auth login` |
 
 #### Processing Options
 
@@ -212,8 +217,22 @@ grobid_client --input "~/data/**/*.pdf"   --output ~/results processFulltextDocu
 >   grobid_client --input "s3://my-bucket/pdfs/*.pdf"        --output ~/out processFulltextDocument   # loose PDFs
 >   grobid_client --input "s3://my-bucket/zips/"             --output ~/out processFulltextDocument   # every object under a prefix
 >   ```
+> - **Hugging Face** (requires `pip install "grobid-client-python[hf]"`): pass the `hf://` path of a file, a folder or
+>   a glob in a **dataset** (`hf://datasets/<user>/<dataset>/...`) or a **bucket** (`hf://buckets/<user>/<bucket>/...`)
+>   that holds the documents as files. A folder is read recursively and the output mirrors its tree; a dataset
+>   revision can follow its name (`<dataset>@v1.0`). As with S3, a remote zip is range-streamed and loose PDFs are
+>   fetched a batch at a time into memory. Only inputs are read from Hugging Face: `--output` is a local directory.
+>   ```bash
+>   grobid_client --input "hf://datasets/my-org/papers"            --output ~/out processFulltextDocument   # a whole dataset
+>   grobid_client --input "hf://datasets/my-org/papers/2021"       --output ~/out processFulltextDocument   # one folder
+>   grobid_client --input "hf://datasets/my-org/papers/**/*.pdf"   --output ~/out processFulltextDocument   # a glob
+>   grobid_client --input "hf://buckets/my-org/scans/batch-01.zip" --output ~/out processFulltextDocument   # a zip in a bucket
+>   ```
+>   A public dataset or bucket needs no account. For a **private or gated** one, log in once with `hf auth login`, or
+>   set the `HF_TOKEN` environment variable; `--hf-token` (`GrobidClient(hf_token=...)` in Python) passes a token
+>   explicitly, but ends up in the shell history. When the source cannot be read, the run stops and says so.
 >
-> A **manifest of paths** (local, glob or `s3://`, one per line, `#` comments allowed) can be processed together via
+> A **manifest of paths** (local, glob, `s3://` or `hf://`, one per line, `#` comments allowed) can be processed together via
 > `--input-list paths.txt` (combinable with `--input`).
 
 > [!NOTE]
@@ -346,7 +365,7 @@ Documents that do not name themselves are named `document-1.pdf`, `document-2.pd
 come back **in the order the documents were given**, not in completion order, so they can be zipped back onto whatever
 the caller has them keyed by. A document that fails does not stop the others: its own entry carries the error status.
 
-Before an in-memory run starts (this includes archive and `s3://` streaming), the client asks the server's `/api/health`
+Before an in-memory run starts (this includes archive, `s3://` and `hf://` streaming), the client asks the server's `/api/health`
 how many engines it actually has and logs a warning when the requested concurrency `n` exceeds them - the surplus
 requests would only queue on the server or bounce as 503 - and an info message when engines would sit idle. The check is
 advisory: a server without the endpoint (older GROBID) never blocks the run.
@@ -415,7 +434,7 @@ settings.
 | Parameter       | Description                                                                                                      | Default                 |
 |-----------------|------------------------------------------------------------------------------------------------------------------|-------------------------|
 | `grobid_server` | GROBID server URL                                                                                                | `http://localhost:8070` |
-| `queue_size`    | Number of files queued per processing chunk. See [Choosing a queue size](#choosing-a-queue-size). | 1000 for local directories, 1.2 × `n` for archives and S3 |
+| `queue_size`    | Number of files queued per processing chunk. See [Choosing a queue size](#choosing-a-queue-size). | 1000 for local directories, 1.2 × `n` for archives, S3 and Hugging Face |
 | `sleep_time`    | Wait time when server is busy (seconds)                                                                          | 5                       |
 | `timeout`       | Client-side timeout (seconds)                                                                                    | 180                     |
 | `coordinates`   | XML elements for coordinate extraction                                                                           | See above               |
@@ -440,7 +459,7 @@ explicitly only if you need to override that. A few guidelines:
 - **Local PDF directories:** the queue holds only file paths (each file is opened when it is sent), so large values
   are essentially free — the default is 1000. At the end of each chunk the pool waits for its slowest document, so a
   large queue keeps the workers busy.
-- **Archives (zip/tar) and S3:** each chunk is read or downloaded *into memory* before processing starts, so peak RAM
+- **Archives (zip/tar), S3 and Hugging Face:** each chunk is read or downloaded *into memory* before processing starts, so peak RAM
   grows with `queue_size × average file size`. Keep it moderate — the 1.2 × `n` default is a safe floor; going up to
   a few multiples of `n` (e.g. 2–5 ×) trades memory for slightly better throughput around chunk boundaries.
 

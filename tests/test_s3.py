@@ -64,7 +64,7 @@ def _tei(out):
 def test_split_and_basename():
     c = _client()
     assert c._split_s3("s3://bucket/a/b/c.zip") == ("bucket", "a/b/c.zip")
-    assert c._s3_basename("s3://bucket/a/b/c.zip") == "c.zip"
+    assert c._remote_basename("s3://bucket/a/b/c.zip") == "c.zip"
     assert c._is_s3("s3://bucket/x") is True
     assert c._is_s3("/local/x") is False
 

@@ -28,6 +28,9 @@ dynamic = ['version', "dependencies"]
 # Streaming inputs directly from S3 (s3:// URIs/prefixes). smart_open provides
 # a seekable, range-streamed reader so remote zips are never fully downloaded.
 s3 = ["smart_open[s3]>=6.0", "boto3"]
+# Reading inputs from Hugging Face datasets and buckets (hf:// URIs).
+# 1.5.0 is the first release that knows about buckets.
+hf = ["huggingface_hub>=1.5.0"]
 # Everything the test-suite needs (moto mocks S3 for tests/test_s3.py, which
 # is skipped without it). `pip install -e .[dev]` as the Readme says.
 dev = [
@@ -39,6 +42,8 @@ dev = [
     "moto[s3]>=4.0",
     "smart_open[s3]>=6.0",
     "boto3",
+    # tests/test_hf.py is skipped without it: huggingface_hub needs Python 3.9
+    "huggingface_hub>=1.5.0; python_version >= '3.9'",
 ]
 
 [tool.setuptools.dynamic]
