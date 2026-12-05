@@ -20,7 +20,7 @@ maintainers = [
 ]
 description = "Simple python client for GROBID REST services"
 readme = "Readme.md"
-requires-python = ">=3.8"
+requires-python = ">=3.9"
 
 dynamic = ['version', "dependencies"]
 
@@ -42,8 +42,8 @@ dev = [
     "moto[s3]>=4.0",
     "smart_open[s3]>=6.0",
     "boto3",
-    # tests/test_hf.py is skipped without it: huggingface_hub needs Python 3.9
-    "huggingface_hub>=1.5.0; python_version >= '3.9'",
+    # tests/test_hf.py is skipped without it
+    "huggingface_hub>=1.5.0",
 ]
 
 [tool.setuptools.dynamic]

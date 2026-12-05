@@ -1087,7 +1087,7 @@ class GrobidClient(ApiClient):
             return huggingface_hub
         except ImportError as e:
             raise ImportError(
-                "Reading from hf:// requires the optional 'hf' extra (Python 3.9 or later). "
+                "Reading from hf:// requires the optional 'hf' extra. "
                 "Install it with: pip install grobid-client-python[hf]"
             ) from e
 
