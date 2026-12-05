@@ -100,6 +100,7 @@ class TestMain:
                 '--include_raw_citations', '--include_raw_affiliations', '--force',
                 '--skip_errors', '--tei_coordinates', '--segment_sentences', '--verbose',
                 '--flavor', 'article/light', '--json', '--markdown', '--no-sign-request',
+                '--hf-token', 'hf_secret',
                 'processFulltextDocument',
             ])
             pp.assert_called_once()
@@ -115,7 +116,7 @@ class TestMain:
                 'markdown_output': True, 'skip_errors': True,
             }
             assert constructed == {'config_path': 'my.json', 'verbose': True,
-                                   's3_no_sign_request': True,
+                                   's3_no_sign_request': True, 'hf_token': 'hf_secret',
                                    'grobid_server': 'http://srv:8070'}
 
     def test_defaults_when_no_flag_is_given(self):
@@ -132,7 +133,7 @@ class TestMain:
                 assert kwargs[flag] is False, flag
             # the server is only overridden when given on the command line
             assert constructed == {'config_path': None, 'verbose': False,
-                                   's3_no_sign_request': False}
+                                   's3_no_sign_request': False, 'hf_token': None}
 
     def test_camel_case_aliases(self):
         """--teiCoordinates, --generateIDs, --segmentSentences, --skip-errors."""

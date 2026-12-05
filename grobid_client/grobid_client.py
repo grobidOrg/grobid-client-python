@@ -68,6 +68,15 @@ class ServerUnavailableException(Exception):
         self.message = message
 
 
+class HubAccessError(Exception):
+    """Raised when a Hugging Face dataset, bucket or repository cannot be read.
+
+    The Hub answers "not found" both for a source that does not exist and for
+    one the caller may not read, so the message covers both and says how to
+    authenticate.
+    """
+
+
 class GrobidClient(ApiClient):
     # Below this client-side timeout (in seconds) citation consolidation is
     # likely to trigger HTTP 408 (Request Timeout) errors, so we warn the user.
@@ -134,7 +143,8 @@ class GrobidClient(ApiClient):
             config_path: Optional[str] = None,
             check_server: bool = True,
             verbose: bool = False,
-            s3_no_sign_request: bool = False
+            s3_no_sign_request: bool = False,
+            hf_token: Optional[str] = None
     ) -> None:
         # Store verbose parameter for logging configuration
         self.verbose = verbose
@@ -142,6 +152,11 @@ class GrobidClient(ApiClient):
         # --no-sign-request) instead of with the default credential chain
         self.s3_no_sign_request = s3_no_sign_request
         self._s3_client_instance: Any = None
+        # Token for hf:// inputs that are private or gated. Left to None, the
+        # Hugging Face library falls back to the HF_TOKEN environment variable
+        # and then to the token stored by `hf auth login`
+        self.hf_token = hf_token
+        self._hf_fs_instance: Any = None
         # Set when a run is being interrupted: the worker threads waiting to
         # re-post a document to a busy server give up instead of retrying
         self._stopping = threading.Event()
@@ -726,7 +741,8 @@ class GrobidClient(ApiClient):
         """Process a list of inputs.
 
         Each input may be a local path, a shell glob (``**/*.pdf``), a directory,
-        a local archive, or an ``s3://`` object/prefix/glob. This backs both the
+        a local archive, an ``s3://`` object/prefix/glob, or a ``hf://``
+        file/folder/glob of a Hugging Face dataset or bucket. This backs both the
         ``--input`` option (a single input) and ``--input-list`` (a manifest file
         of paths). Results from all inputs are aggregated into one summary.
         """
@@ -749,7 +765,7 @@ class GrobidClient(ApiClient):
             self.logger.warning(f"No files match input(s): {inputs}")
             return
 
-        # Partition into archives (streamed), remote loose files (s3) and local
+        # Partition into archives (streamed), remote loose files (s3, hf) and local
         # filesystem files (directories are expanded to their eligible files).
         # Local files are grouped with the base directory their output paths
         # are computed from: a directory given as input is the base of the
@@ -760,13 +776,13 @@ class GrobidClient(ApiClient):
         fs_groups: List[Tuple[str, list]] = []
         loose_files = []
         for path in matched_paths:
-            if self._is_s3(path):
+            if self._is_remote(path):
                 if self._looks_like_archive(path):
                     archive_paths.append(path)
-                elif self._is_eligible_input(self._s3_basename(path), service):
+                elif self._is_eligible_input(self._remote_basename(path), service):
                     remote_files.append(path)
                 else:
-                    self.logger.debug(f"Skipping s3 input (not an eligible file/archive): {path}")
+                    self.logger.debug(f"Skipping remote input (not an eligible file/archive): {path}")
             elif self._is_archive(path):
                 archive_paths.append(path)
             elif os.path.isdir(path):
@@ -815,10 +831,16 @@ class GrobidClient(ApiClient):
                 skipped_files_count += bs
             total_files += len(fs_files)
 
-        # Loose remote (s3) files: streamed into memory one chunk at a time
-        if remote_files:
+        # Loose remote files: streamed into memory one chunk at a time. Each
+        # store goes on its own, as its files are named relative to the prefix
+        # they share, and an s3 key shares none with a hf path.
+        for store_files in (
+                [f for f in remote_files if self._is_s3(f)],
+                [f for f in remote_files if self._is_hf(f)]):
+            if not store_files:
+                continue
             rt, rp, re_count, rs = self._process_remote_files(
-                service, remote_files, output, n,
+                service, store_files, output, n,
                 generate_ids, consolidate_header, consolidate_citations,
                 include_raw_citations, include_raw_affiliations, tei_coordinates,
                 segment_sentences, force, verbose, flavor, json_output, markdown_output,
@@ -829,7 +851,7 @@ class GrobidClient(ApiClient):
             skipped_files_count += rs
             total_files += rt
 
-        # Archives (local or s3 zip) are streamed entry-by-entry per chunk
+        # Archives (local, or a zip on s3/hf) are streamed entry-by-entry per chunk
         for archive_path in archive_paths:
             at, ap, ae, as_count = self._process_archive_core(
                 service, archive_path, output, n,
@@ -856,13 +878,15 @@ class GrobidClient(ApiClient):
     def _resolve_input_paths(self, input_path: str) -> list:
         """Resolve an input into a sorted list of concrete paths.
 
-        Handles ``s3://`` URIs/prefixes/globs, shell-style glob patterns
+        Handles ``s3://`` and ``hf://`` URIs/prefixes/globs, shell-style glob patterns
         (including the recursive ``**``) and ``~`` expansion. A plain local path
         without glob metacharacters is returned as-is (so callers can still
         handle a missing path themselves).
         """
         if self._is_s3(input_path):
             return self._resolve_s3_paths(input_path)
+        if self._is_hf(input_path):
+            return self._resolve_hf_paths(input_path)
         expanded = os.path.expanduser(input_path)
         if glob.has_magic(expanded):
             return sorted(glob.glob(expanded, recursive=True))
@@ -892,6 +916,58 @@ class GrobidClient(ApiClient):
             return os.path.dirname(abs_files[0])
         return base if os.path.isdir(base) else os.path.dirname(base)
 
+    # ---- Remote inputs: what s3:// and hf:// have in common ----
+
+    def _is_remote(self, path: Any) -> bool:
+        """Return True if path is a remote URI (s3:// or hf://)."""
+        return self._is_s3(path) or self._is_hf(path)
+
+    def _remote_key(self, uri: str) -> str:
+        """Return the path of a remote object inside its store.
+
+        For s3:// that is the key, without the bucket. For hf:// it is
+        everything after the scheme (e.g. datasets/user/repo/pdfs/a.pdf): the
+        repository is part of it, and falls into the common prefix that
+        _remote_common_prefix strips.
+        """
+        if self._is_hf(uri):
+            return uri[len("hf://"):]
+        return self._split_s3(uri)[1]
+
+    def _remote_basename(self, uri: str) -> str:
+        """Return the last path component of a remote object."""
+        return self._remote_key(uri).rsplit("/", 1)[-1]
+
+    def _remote_common_prefix(self, uris: list) -> str:
+        """Return the key prefix (up to a '/') shared by all the given objects.
+
+        Plays the role _common_base plays for local files: loose remote
+        objects are named relative to it, so pdfs/a/x.pdf and pdfs/b/x.pdf
+        listed under pdfs/ become a/x.pdf and b/x.pdf and do not collide on
+        the same output file.
+        """
+        keys = [self._remote_key(uri) for uri in uris]
+        if not keys:
+            return ""
+        if len(keys) == 1:
+            prefix = keys[0]
+        else:
+            prefix = os.path.commonprefix(keys)
+        return prefix[:prefix.rfind("/") + 1] if "/" in prefix else ""
+
+    def _remote_relative_name(self, uri: str, prefix: str) -> str:
+        """Name a remote object by its key relative to prefix (see above)."""
+        key = self._remote_key(uri)
+        name = key[len(prefix):] if prefix and key.startswith(prefix) else key
+        safe = self._safe_member_path("", name)
+        return safe if safe else self._remote_basename(uri)
+
+    def _remote_open(self, uri: str) -> BinaryIO:
+        """Open a remote object as a seekable binary stream."""
+        if self._is_hf(uri):
+            return self._hf_open(uri)
+        return self._s3_open(uri)
+
     # ---- S3 support (optional 's3' extra: smart_open + boto3) ----
 
     @staticmethod
@@ -904,34 +980,6 @@ class GrobidClient(ApiClient):
         """Split an s3://bucket/key URI into (bucket, key)."""
         bucket, _, key = uri[len("s3://"):].partition("/")
         return bucket, key
-
-    def _s3_basename(self, uri: str) -> str:
-        """Return the last path component of an s3:// key."""
-        return self._split_s3(uri)[1].rsplit("/", 1)[-1]
-
-    def _s3_common_prefix(self, uris: list) -> str:
-        """Return the key prefix (up to a '/') shared by all the given objects.
-
-        Plays the role _common_base plays for local files: loose remote
-        objects are named relative to it, so pdfs/a/x.pdf and pdfs/b/x.pdf
-        listed under pdfs/ become a/x.pdf and b/x.pdf and do not collide on
-        the same output file.
-        """
-        keys = [self._split_s3(uri)[1] for uri in uris]
-        if not keys:
-            return ""
-        if len(keys) == 1:
-            prefix = keys[0]
-        else:
-            prefix = os.path.commonprefix(keys)
-        return prefix[:prefix.rfind("/") + 1] if "/" in prefix else ""
-
-    def _s3_relative_name(self, uri: str, prefix: str) -> str:
-        """Name a remote object by its key relative to prefix (see above)."""
-        key = self._split_s3(uri)[1]
-        name = key[len(prefix):] if prefix and key.startswith(prefix) else key
-        safe = self._safe_member_path("", name)
-        return safe if safe else self._s3_basename(uri)
 
     def _import_smart_open(self) -> Any:
         try:
@@ -1010,6 +1058,175 @@ class GrobidClient(ApiClient):
                 if pattern is None or fnmatch.fnmatch(k, pattern):
                     keys.append(k)
         return [f"s3://{bucket}/{k}" for k in sorted(keys)]
+
+    # ---- Hugging Face support (optional 'hf' extra: huggingface_hub) ----
+
+    # A hf:// path inside a repository and ending like this is taken for a file
+    # without asking the Hub, so that a long list of documents does not cost
+    # one request each to resolve
+    HF_FILE_EXTENSIONS = (".pdf", ".txt", ".xml") + ARCHIVE_EXTENSIONS
+
+    @staticmethod
+    def _is_hf(path: Any) -> bool:
+        """Return True if path is a hf:// URI (dataset, bucket or other Hub repository)."""
+        return isinstance(path, str) and path.startswith("hf://")
+
+    def _is_hf_file_path(self, uri: str) -> bool:
+        """Tell, from its name alone, whether a hf:// URI is a document or an archive.
+
+        Only a path below the repository can be: hf://datasets/user/scans.pdf
+        is a dataset named scans.pdf (they exist), to be listed.
+        """
+        parts = uri[len("hf://"):].split("/")
+        return (len(parts) >= 4 and parts[0] in ("datasets", "buckets", "spaces")
+                and parts[-1].lower().endswith(self.HF_FILE_EXTENSIONS))
+
+    def _import_huggingface_hub(self) -> Any:
+        try:
+            import huggingface_hub
+            return huggingface_hub
+        except ImportError as e:
+            raise ImportError(
+                "Reading from hf:// requires the optional 'hf' extra. "
+                "Install it with: pip install grobid-client-python[hf]"
+            ) from e
+
+    def _hf_fs(self) -> Any:
+        """Return the Hugging Face filesystem shared by listing and reading.
+
+        It resolves hf://datasets/..., hf://buckets/... (and the other
+        repository types) and reads files over HTTP ranges. The instance is
+        this client's own rather than the one fsspec shares process-wide, so
+        that the token of one client is never used by another.
+        """
+        if self._hf_fs_instance is None:
+            hub = self._import_huggingface_hub()
+            self._hf_fs_instance = hub.HfFileSystem(token=self.hf_token, skip_instance_cache=True)
+        return self._hf_fs_instance
+
+    def _hf_access_error(self, uri: str, error: BaseException) -> Optional[HubAccessError]:
+        """Return the error to raise if `error` means that uri cannot be reached.
+
+        That is a repository or bucket the Hub reports as not found (its answer
+        for a private one read without the rights, as for a missing one), a
+        gated one, or a rejected token. Anything else (a file missing from a
+        readable repository, a network failure) gives None.
+
+        A gated repository can be listed by anyone: it is reading a file of it
+        that fails, so this is asked on reads as well as on listings.
+        """
+        # The Hub's error is seldom the one that surfaces: the file system
+        # raises FileNotFoundError from it, and zipfile, reading a zip it is
+        # refused, reports "not a zip file" over it
+        chain: List[BaseException] = []
+        link: Optional[BaseException] = error
+        while link is not None and link not in chain:
+            chain.append(link)
+            link = link.__cause__ or link.__context__
+        names = {cls.__name__ for link in chain for cls in type(link).__mro__}
+        statuses = {getattr(getattr(link, "response", None), "status_code", None) for link in chain}
+        unreachable = bool(names & {"RepositoryNotFoundError", "BucketNotFoundError"})
+        if not unreachable and not ("HfHubHTTPError" in names and statuses & {401, 403}):
+            return None
+
+        hub = self._import_huggingface_hub()
+        token = self.hf_token
+        if token is None and not hub.constants.HF_HUB_DISABLE_IMPLICIT_TOKEN:
+            token = hub.get_token()
+        if "GatedRepoError" in names:
+            if token is None:
+                return HubAccessError(
+                    f"Cannot read {uri}: the repository is gated and no Hugging Face token was "
+                    "found. Ask for access on its page, then log in with `hf auth login`, set the "
+                    "HF_TOKEN environment variable, or pass a token (--hf-token on the command "
+                    "line, hf_token= in Python)."
+                )
+            return HubAccessError(
+                f"Cannot read {uri}: the repository is gated and the account of the Hugging Face "
+                "token in use has not been given access. Ask for it on the repository's page "
+                "(`hf auth whoami` tells which account that is)."
+            )
+        if token is None:
+            return HubAccessError(
+                f"Cannot read {uri}: it does not exist, or it is private or gated and no "
+                "Hugging Face token was found. Log in with `hf auth login`, set the HF_TOKEN "
+                "environment variable, or pass a token (--hf-token on the command line, "
+                "hf_token= in Python)."
+            )
+        return HubAccessError(
+            f"Cannot read {uri}: it does not exist, or the Hugging Face token in use has no "
+            "access to it. Check the name, and the account with `hf auth whoami`."
+        )
+
+    def _raise_if_unreachable(self, uri: str, error: BaseException) -> None:
+        """Raise HubAccessError when `error` means the source of uri cannot be read.
+
+        Such a failure is not one document's: no file of that repository will
+        be read until the caller authenticates, so the run stops and says so
+        rather than report every document as failed.
+        """
+        if isinstance(error, HubAccessError):
+            raise error
+        if self._is_hf(uri):
+            access_error = self._hf_access_error(uri, error)
+            if access_error is not None:
+                raise access_error from error
+
+    def _hf_open(self, uri: str) -> BinaryIO:
+        """Open a Hub file as a seekable binary stream (HTTP range-streamed).
+
+        As for S3, zipfile can then read the central directory and the
+        requested entries of a remote zip without downloading all of it.
+        """
+        try:
+            return self._hf_fs().open(uri, "rb")
+        except Exception as e:
+            self._raise_if_unreachable(uri, e)
+            raise
+
+    def _resolve_hf_paths(self, uri: str) -> list:
+        """Resolve a hf:// file/folder/glob into a sorted list of file URIs.
+
+        - ``hf://datasets/user/repo/papers/a.pdf``  -> that single file
+        - ``hf://datasets/user/repo``               -> every file of the dataset
+        - ``hf://buckets/user/bucket/papers``       -> every file under the folder
+        - ``hf://datasets/user/repo/**/*.pdf``      -> the files matching the glob
+
+        A revision can follow the repository name (``user/repo@v1.0``).
+        Raises HubAccessError when the repository or bucket cannot be reached.
+        """
+        key = uri[len("hf://"):]
+        has_magic = glob.has_magic(key)
+        if not has_magic and self._is_hf_file_path(uri):
+            return [uri]  # a concrete file: whether it can be read is found out when opening it
+
+        try:
+            fs = self._hf_fs()
+            # A long-lived client must not list from a previous run's cache
+            fs.invalidate_cache()
+            if has_magic:
+                magic = min(uri.find(c) for c in "*?[" if c in uri)
+                # Checked first: glob() itself reports an unreachable
+                # repository as nothing matched
+                fs.info(uri[:magic].rsplit("/", 1)[0])
+                found = [name for name, info in fs.glob(uri, detail=True).items() if info["type"] == "file"]
+            elif fs.info(uri)["type"] == "file":
+                return [uri]
+            else:
+                found = fs.find(uri)
+        except NotImplementedError:
+            # The Hub cannot be listed above a repository (hf://datasets, hf://datasets/user)
+            self.logger.warning(f"Invalid hf uri (a dataset, bucket or repository is expected): {uri}")
+            return []
+        except ImportError:
+            raise
+        except Exception as e:
+            self._raise_if_unreachable(uri, e)
+            if isinstance(e, FileNotFoundError):
+                self.logger.warning(f"Input path does not exist: {uri}")
+                return []
+            raise
+        return [f"hf://{name}" for name in sorted(found)]
 
     def _print_processing_summary(
             self,
@@ -1160,20 +1377,21 @@ class GrobidClient(ApiClient):
         """Open a zip/tar archive and return (kind, handle, member_names).
 
         member_names contains only regular files (directories are skipped).
-        For s3:// zips the archive is range-streamed (not fully downloaded); the
-        underlying stream is stashed on the handle so the caller can close it.
+        For s3:// and hf:// zips the archive is range-streamed (not fully
+        downloaded); the underlying stream is stashed on the handle so the
+        caller can close it.
 
         The handle is a ZipFile or a TarFile, which share no common interface
         here: which one it is, is what the returned "kind" tag is for, and it is
         the tag - not the type - that the callers dispatch on.
         """
         archive: Any
-        if self._is_s3(archive_path):
+        if self._is_remote(archive_path):
             if not archive_path.lower().endswith(".zip"):
                 raise ValueError(
-                    f"Only .zip archives can be range-streamed over s3://: {archive_path}"
+                    f"Only .zip archives can be range-streamed from s3:// or hf://: {archive_path}"
                 )
-            stream = self._s3_open(archive_path)
+            stream = self._remote_open(archive_path)
             try:
                 archive = zipfile.ZipFile(stream)
             except BaseException:
@@ -1374,10 +1592,10 @@ class GrobidClient(ApiClient):
 
         # Results must survive the temporary extraction directories, so when no
         # output is given we default to a directory named after the archive. For
-        # s3 archives there is no local home, so use the object's basename.
+        # remote archives there is no local home, so use the object's basename.
         if output is None:
-            if self._is_s3(archive_path):
-                output = self._archive_stem(self._s3_basename(archive_path))
+            if self._is_remote(archive_path):
+                output = self._archive_stem(self._remote_basename(archive_path))
             else:
                 output = self._archive_stem(archive_path)
 
@@ -1386,7 +1604,9 @@ class GrobidClient(ApiClient):
         except Exception as e:
             # Without credentials no s3:// archive of the run can be read:
             # stop, so that the caller can say so (and suggest
-            # --no-sign-request) rather than report nothing to process
+            # --no-sign-request) rather than report nothing to process.
+            # The same goes for a hf:// repository that cannot be read.
+            self._raise_if_unreachable(archive_path, e)
             if _is_missing_credentials(e):
                 raise
             self.logger.error(f"Could not open archive {archive_path}: {str(e)}")
@@ -1550,7 +1770,7 @@ class GrobidClient(ApiClient):
             markdown_output: bool,
             skip_errors: bool = False
     ) -> Tuple[int, int, int, int]:
-        """Stream loose remote (s3) files into memory in chunks and process them.
+        """Stream loose remote (s3 or hf) files into memory in chunks and process them.
 
         Returns (total, processed, errors, skipped). Objects are fetched a
         batch at a time straight into memory, so nothing is written to disk and
@@ -1567,7 +1787,7 @@ class GrobidClient(ApiClient):
         print(f"Found {total} remote file(s) to process", flush=True)
         # Objects are named relative to their common prefix so that the
         # output mirrors the listed "directory", as it does for local ones
-        prefix = self._s3_common_prefix(uris)
+        prefix = self._remote_common_prefix(uris)
         processed_count = 0
         error_count = 0
         skipped_count = 0
@@ -1586,13 +1806,14 @@ class GrobidClient(ApiClient):
                     if verbose:
                         self.logger.info(f"Fetching {uri}")
                     try:
-                        with self._s3_open(uri) as source:
+                        with self._remote_open(uri) as source:
                             document = io.BytesIO(source.read())
                     except Exception as e:
+                        self._raise_if_unreachable(uri, e)
                         self.logger.error(f"Failed to fetch {uri}: {str(e)}")
                         error_count += 1
                         continue
-                    document.name = self._s3_relative_name(uri, prefix)
+                    document.name = self._remote_relative_name(uri, prefix)
                     documents.append(document)
 
                 if not documents:
@@ -1623,19 +1844,20 @@ class GrobidClient(ApiClient):
                 skipped_count += batch_skipped
                 continue
 
-            temp_dir = tempfile.mkdtemp(prefix="grobid_s3_")
+            temp_dir = tempfile.mkdtemp(prefix="grobid_remote_")
             try:
                 local_files = []
                 for uri in chunk:
                     if verbose:
                         self.logger.info(f"Fetching {uri}")
-                    dest = os.path.join(temp_dir, self._s3_relative_name(uri, prefix))
+                    dest = os.path.join(temp_dir, self._remote_relative_name(uri, prefix))
                     try:
                         os.makedirs(os.path.dirname(dest), exist_ok=True)
-                        with self._s3_open(uri) as src, open(dest, "wb") as out_file:
+                        with self._remote_open(uri) as src, open(dest, "wb") as out_file:
                             shutil.copyfileobj(src, out_file)
                         local_files.append(dest)
                     except Exception as e:
+                        self._raise_if_unreachable(uri, e)
                         self.logger.error(f"Failed to fetch {uri}: {str(e)}")
                         error_count += 1
 
@@ -2281,12 +2503,12 @@ def main() -> None:
     parser.add_argument(
         "--input",
         default=None,
-        help="input to process: a directory, a file, a .zip/.tar/.tar.gz archive, a glob pattern (e.g. '**/*.pdf', 'paper*.zip'), or an s3:// object/prefix/glob (requires the 's3' extra). Archives are streamed and never fully decompressed."
+        help="input to process: a directory, a file, a .zip/.tar/.tar.gz archive, a glob pattern (e.g. '**/*.pdf', 'paper*.zip'), an s3:// object/prefix/glob (requires the 's3' extra), or a hf:// file/folder/glob of a Hugging Face dataset or bucket, e.g. hf://datasets/user/repo/pdfs (requires the 'hf' extra). Archives are streamed and never fully decompressed."
     )
     parser.add_argument(
         "--input-list",
         default=None,
-        help="path to a text file with one input per line (local path, glob or s3:// URI); all are processed together. Lines starting with '#' are ignored."
+        help="path to a text file with one input per line (local path, glob, s3:// or hf:// URI); all are processed together. Lines starting with '#' are ignored."
     )
     parser.add_argument(
         "--output",
@@ -2384,12 +2606,23 @@ def main() -> None:
         action="store_true",
         help="read s3:// inputs anonymously, without AWS credentials (for public buckets, as the AWS CLI option of the same name)",
     )
+    parser.add_argument(
+        "--hf-token",
+        dest="hf_token",
+        default=None,
+        help="Hugging Face token for hf:// inputs that are private or gated. Prefer `hf auth login` or the HF_TOKEN environment variable, which need no option and keep the token out of the shell history",
+    )
 
     args = parser.parse_args()
 
     input_path = args.input
     input_list = args.input_list
     config_path = args.config
+    # Results are written to a local directory: caught here, a remote --output
+    # would otherwise be created as a local directory named "hf:" or "s3:"
+    if args.output is not None and args.output.startswith(("hf://", "s3://")):
+        temp_logger.error(f"--output must be a local directory, {args.output} is only supported as an input")
+        sys.exit(1)
     output_path = os.path.expanduser(args.output) if args.output is not None else None
     flavor = args.flavor
     json_output = args.json
@@ -2410,7 +2643,8 @@ def main() -> None:
     try:
         # Only pass grobid_server if it was explicitly provided (not the default)
         client_kwargs = {'config_path': config_path, 'verbose': args.verbose,
-                         's3_no_sign_request': args.no_sign_request}
+                         's3_no_sign_request': args.no_sign_request,
+                         'hf_token': args.hf_token}
         if args.server is not None:  # Only override if user specified a different server
             client_kwargs['grobid_server'] = args.server
 
@@ -2471,7 +2705,7 @@ def main() -> None:
 
     # A mistyped --input used to log a warning and exit 0, which a script
     # cannot tell from a run that had nothing left to do
-    if (input_path is not None and not input_path.startswith("s3://")
+    if (input_path is not None and not input_path.startswith(("s3://", "hf://"))
             and not glob.has_magic(input_path) and not os.path.exists(os.path.expanduser(input_path))):
         logger.error(f"Input path does not exist: {input_path}")
         sys.exit(1)
