@@ -20,7 +20,7 @@ maintainers = [
 ]
 description = "Simple python client for GROBID REST services"
 readme = "Readme.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 
 dynamic = ['version', "dependencies"]
 

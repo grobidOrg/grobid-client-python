@@ -41,7 +41,7 @@ concurrent processing capabilities for PDF documents, reference strings, and pat
 
 ## 📋 Prerequisites
 
-- **Python**: 3.9 - 3.15 (tested versions)
+- **Python**: 3.10 - 3.15 (tested versions)
 - **GROBID Server**: A running GROBID service instance
     - Local installation: [GROBID Documentation](http://grobid.readthedocs.io/)
     - Docker: `docker run -t --rm -p 8070:8070 lfoppiano/grobid:0.8.2`
@@ -789,7 +789,7 @@ Tests are automatically run via GitHub Actions on:
 
 - Push to main branch
 - Pull requests
-- Multiple Python versions (3.9-3.15)
+- Multiple Python versions (3.10-3.15)
 
 ## 📊 Performance
 
