@@ -77,6 +77,10 @@ class HubAccessError(Exception):
     """
 
 
+class TypedAreasError(Exception):
+    """Raised when the typed areas asked for a document cannot be obtained."""
+
+
 class GrobidClient(ApiClient):
     # Below this client-side timeout (in seconds) citation consolidation is
     # likely to trigger HTTP 408 (Request Timeout) errors, so we warn the user.
@@ -95,6 +99,15 @@ class GrobidClient(ApiClient):
     # Error markers are <stem>_<HTTP status>.txt
     ERROR_FILE_RE = re.compile(r"_[1-5]\d{2}\.txt$")
     TEI_SUFFIX = ".grobid.tei.xml"
+
+    # Typed areas - the layout of a document: its figures, tables, and what
+    # to leave out - are sent along with the PDF to the services that take
+    # them. They are kept in <document name>.typed_areas.json; a document
+    # they were asked for and could not be had for is not sent to GROBID,
+    # and gets an error marker with this status instead.
+    TYPED_AREAS_SUFFIX = ".typed_areas.json"
+    TYPED_AREAS_SERVICES = ("processFulltextDocument", "processHeaderDocument", "processReferences")
+    TYPED_AREAS_FAILED = 424
 
     # Name given to a PDF that is passed as bytes and left unnamed by the caller.
     # A multipart part needs a filename, and GROBID echoes it in its own logs and
@@ -163,6 +176,8 @@ class GrobidClient(ApiClient):
         # Output file -> the input writing it in the current run (see
         # _claim_output_file)
         self._output_claims: dict = {}
+        # Services already warned that they do not take typed areas
+        self._typed_areas_warned: set = set()
 
         # Initialize config with defaults
         self.config = copy.deepcopy(self.DEFAULT_CONFIG)
@@ -702,7 +717,10 @@ class GrobidClient(ApiClient):
             flavor: Optional[str] = None,
             json_output: bool = False,
             markdown_output: bool = False,
-            skip_errors: bool = False
+            skip_errors: bool = False,
+            typed_area: bool = False,
+            typed_areas_dir: Optional[str] = None,
+            typed_area_server: Optional[str] = None
     ) -> None:
         if input_path is None:
             self.logger.warning("No input path provided")
@@ -716,6 +734,9 @@ class GrobidClient(ApiClient):
             force=force, verbose=verbose, flavor=flavor,
             json_output=json_output, markdown_output=markdown_output,
             skip_errors=skip_errors,
+            typed_area=typed_area,
+            typed_areas_dir=typed_areas_dir,
+            typed_area_server=typed_area_server,
         )
 
     def process_paths(
@@ -736,7 +757,10 @@ class GrobidClient(ApiClient):
             flavor: Optional[str] = None,
             json_output: bool = False,
             markdown_output: bool = False,
-            skip_errors: bool = False
+            skip_errors: bool = False,
+            typed_area: bool = False,
+            typed_areas_dir: Optional[str] = None,
+            typed_area_server: Optional[str] = None
     ) -> None:
         """Process a list of inputs.
 
@@ -745,6 +769,10 @@ class GrobidClient(ApiClient):
         file/folder/glob of a Hugging Face dataset or bucket. This backs both the
         ``--input`` option (a single input) and ``--input-list`` (a manifest file
         of paths). Results from all inputs are aggregated into one summary.
+
+        ``typed_area``, ``typed_areas_dir`` and ``typed_area_server`` send the
+        typed areas of each PDF along with it (see _resolve_typed_areas); a
+        PDF they cannot be had for is counted as an error and not processed.
         """
         start_time = time.time()
         self._output_claims = {}
@@ -824,7 +852,10 @@ class GrobidClient(ApiClient):
                     generate_ids, consolidate_header, consolidate_citations,
                     include_raw_citations, include_raw_affiliations, tei_coordinates,
                     segment_sentences, force, verbose, flavor, json_output, markdown_output,
-                    skip_errors=skip_errors
+                    skip_errors=skip_errors,
+                    typed_area=typed_area,
+                    typed_areas_dir=typed_areas_dir,
+                    typed_area_server=typed_area_server
                 )
                 processed_files_count += bp
                 errors_files_count += be
@@ -844,7 +875,10 @@ class GrobidClient(ApiClient):
                 generate_ids, consolidate_header, consolidate_citations,
                 include_raw_citations, include_raw_affiliations, tei_coordinates,
                 segment_sentences, force, verbose, flavor, json_output, markdown_output,
-                skip_errors=skip_errors
+                skip_errors=skip_errors,
+                typed_area=typed_area,
+                typed_areas_dir=typed_areas_dir,
+                typed_area_server=typed_area_server
             )
             processed_files_count += rp
             errors_files_count += re_count
@@ -858,7 +892,10 @@ class GrobidClient(ApiClient):
                 generate_ids, consolidate_header, consolidate_citations,
                 include_raw_citations, include_raw_affiliations, tei_coordinates,
                 segment_sentences, force, verbose, flavor, json_output, markdown_output,
-                skip_errors=skip_errors
+                skip_errors=skip_errors,
+                typed_area=typed_area,
+                typed_areas_dir=typed_areas_dir,
+                typed_area_server=typed_area_server
             )
             processed_files_count += ap
             errors_files_count += ae
@@ -1270,7 +1307,10 @@ class GrobidClient(ApiClient):
             flavor: Optional[str],
             json_output: bool,
             markdown_output: bool,
-            skip_errors: bool = False
+            skip_errors: bool = False,
+            typed_area: bool = False,
+            typed_areas_dir: Optional[str] = None,
+            typed_area_server: Optional[str] = None
     ) -> Tuple[int, int, int]:
         """Run process_batch over a list of files in chunks of queue_size.
 
@@ -1298,7 +1338,10 @@ class GrobidClient(ApiClient):
                     consolidate_header, consolidate_citations, include_raw_citations,
                     include_raw_affiliations, tei_coordinates, segment_sentences,
                     force, verbose, flavor, json_output, markdown_output,
-                    skip_errors=skip_errors
+                    skip_errors=skip_errors,
+                    typed_area=typed_area,
+                    typed_areas_dir=typed_areas_dir,
+                    typed_area_server=typed_area_server
                 )
                 processed_files_count += batch_processed
                 errors_files_count += batch_errors
@@ -1311,7 +1354,10 @@ class GrobidClient(ApiClient):
                 consolidate_header, consolidate_citations, include_raw_citations,
                 include_raw_affiliations, tei_coordinates, segment_sentences,
                 force, verbose, flavor, json_output, markdown_output,
-                skip_errors=skip_errors
+                skip_errors=skip_errors,
+                typed_area=typed_area,
+                typed_areas_dir=typed_areas_dir,
+                typed_area_server=typed_area_server
             )
             processed_files_count += batch_processed
             errors_files_count += batch_errors
@@ -1495,7 +1541,10 @@ class GrobidClient(ApiClient):
             flavor: Optional[str] = None,
             json_output: bool = False,
             markdown_output: bool = False,
-            skip_errors: bool = False
+            skip_errors: bool = False,
+            typed_area: bool = False,
+            typed_areas_dir: Optional[str] = None,
+            typed_area_server: Optional[str] = None
     ) -> None:
         """Process the eligible files contained in a zip/tar archive.
 
@@ -1523,7 +1572,9 @@ class GrobidClient(ApiClient):
             service, archive_path, output, n, generate_ids, consolidate_header,
             consolidate_citations, include_raw_citations, include_raw_affiliations,
             tei_coordinates, segment_sentences, force, verbose, flavor,
-            json_output, markdown_output, skip_errors=skip_errors
+            json_output, markdown_output, skip_errors=skip_errors,
+            typed_area=typed_area, typed_areas_dir=typed_areas_dir,
+            typed_area_server=typed_area_server
         )
 
         if total_files == 0:
@@ -1581,7 +1632,10 @@ class GrobidClient(ApiClient):
             flavor: Optional[str],
             json_output: bool,
             markdown_output: bool,
-            skip_errors: bool = False
+            skip_errors: bool = False,
+            typed_area: bool = False,
+            typed_areas_dir: Optional[str] = None,
+            typed_area_server: Optional[str] = None
     ) -> Tuple[int, int, int, int]:
         """Stream and process an archive; return (total, processed, errors, skipped).
 
@@ -1691,6 +1745,9 @@ class GrobidClient(ApiClient):
                         json_output,
                         markdown_output,
                         skip_errors=skip_errors,
+                        typed_area=typed_area,
+                        typed_areas_dir=typed_areas_dir,
+                        typed_area_server=typed_area_server,
                         sources=sources
                     )
                     processed_files_count += batch_processed
@@ -1732,6 +1789,9 @@ class GrobidClient(ApiClient):
                         json_output,
                         markdown_output,
                         skip_errors=skip_errors,
+                        typed_area=typed_area,
+                        typed_areas_dir=typed_areas_dir,
+                        typed_area_server=typed_area_server,
                         sources=extracted_sources
                     )
                     processed_files_count += batch_processed
@@ -1768,7 +1828,10 @@ class GrobidClient(ApiClient):
             flavor: Optional[str],
             json_output: bool,
             markdown_output: bool,
-            skip_errors: bool = False
+            skip_errors: bool = False,
+            typed_area: bool = False,
+            typed_areas_dir: Optional[str] = None,
+            typed_area_server: Optional[str] = None
     ) -> Tuple[int, int, int, int]:
         """Stream loose remote (s3 or hf) files into memory in chunks and process them.
 
@@ -1837,7 +1900,10 @@ class GrobidClient(ApiClient):
                     flavor,
                     json_output,
                     markdown_output,
-                    skip_errors=skip_errors
+                    skip_errors=skip_errors,
+                    typed_area=typed_area,
+                    typed_areas_dir=typed_areas_dir,
+                    typed_area_server=typed_area_server
                 )
                 processed_count += batch_processed
                 error_count += batch_errors
@@ -1882,7 +1948,10 @@ class GrobidClient(ApiClient):
                     flavor,
                     json_output,
                     markdown_output,
-                    skip_errors=skip_errors
+                    skip_errors=skip_errors,
+                    typed_area=typed_area,
+                    typed_areas_dir=typed_areas_dir,
+                    typed_area_server=typed_area_server
                 )
                 processed_count += batch_processed
                 error_count += batch_errors
@@ -1912,6 +1981,9 @@ class GrobidClient(ApiClient):
             json_output: bool = False,
             markdown_output: bool = False,
             skip_errors: bool = False,
+            typed_area: bool = False,
+            typed_areas_dir: Optional[str] = None,
+            typed_area_server: Optional[str] = None,
             sources: Optional[dict] = None
     ) -> Tuple[int, int, int]:
         """Process one batch of inputs, writing a TEI (or an error marker) for each.
@@ -2013,6 +2085,16 @@ class GrobidClient(ApiClient):
                     if verbose:
                         self.logger.info(f"Adding {input_name} to the queue")
 
+                    # Typed areas describe the layout of a PDF: a citation list
+                    # (process_txt) has none, and does not take the arguments.
+                    typed_area_args: dict = {}
+                    if service != 'processCitationList':
+                        typed_area_args = {
+                            "typed_area": typed_area,
+                            "typed_areas_dir": typed_areas_dir,
+                            "typed_area_server": typed_area_server,
+                        }
+
                     r = executor.submit(
                         selected_process,
                         service,
@@ -2026,7 +2108,8 @@ class GrobidClient(ApiClient):
                         segment_sentences,
                         flavor,
                         -1,
-                        -1)
+                        -1,
+                        **typed_area_args)
 
                     results.append(r)
                     planned[input_name] = filename
@@ -2135,7 +2218,10 @@ class GrobidClient(ApiClient):
             segment_sentences: bool = False,
             flavor: Optional[str] = None,
             start: int = -1,
-            end: int = -1
+            end: int = -1,
+            typed_area: bool = False,
+            typed_areas_dir: Optional[str] = None,
+            typed_area_server: Optional[str] = None
     ) -> Tuple[str, int, Optional[str]]:
         """Send a single PDF to GROBID.
 
@@ -2156,6 +2242,9 @@ class GrobidClient(ApiClient):
         Bytes without a stream around them have nothing to be named after, so
         they fall back to ``DEFAULT_IN_MEMORY_NAME``.
 
+        ``typed_area``, ``typed_areas_dir`` and ``typed_area_server`` send the
+        layout of the document along with it: see _resolve_typed_areas.
+
         Returns:
             tuple: (document name, status code, response text)
         """
@@ -2163,7 +2252,9 @@ class GrobidClient(ApiClient):
             service, self._document_name(pdf_file), pdf_file, generate_ids,
             consolidate_header, consolidate_citations, include_raw_citations,
             include_raw_affiliations, tei_coordinates, segment_sentences,
-            flavor, start, end
+            flavor, start, end,
+            typed_area=typed_area, typed_areas_dir=typed_areas_dir,
+            typed_area_server=typed_area_server
         )
 
     def _document_name(self, pdf_file: Any) -> str:
@@ -2203,7 +2294,10 @@ class GrobidClient(ApiClient):
             segment_sentences: bool,
             flavor: Optional[str] = None,
             start: int = -1,
-            end: int = -1
+            end: int = -1,
+            typed_area: bool = False,
+            typed_areas_dir: Optional[str] = None,
+            typed_area_server: Optional[str] = None
     ) -> Tuple[str, int, Optional[str]]:
         """Process a document under a name already decided by the caller."""
         try:
@@ -2212,11 +2306,130 @@ class GrobidClient(ApiClient):
             self.logger.error(f"Failed to read PDF {name}: {str(e)}")
             return (name, 400, f"Failed to open file: {str(e)}")
 
+        # Resolved here, once per document, and not in _send_pdf: a busy
+        # GROBID makes that one post the document again and again, and the
+        # layout of the document does not change in between.
+        typed_areas = None
+        if self._wants_typed_areas(service, typed_area, typed_areas_dir, typed_area_server):
+            try:
+                typed_areas = self._resolve_typed_areas(
+                    name,
+                    os.path.dirname(pdf_file) if isinstance(pdf_file, str) else None,
+                    open_handle, typed_areas_dir, typed_area_server)
+            except TypedAreasError as e:
+                # Not sent without them: the TEI would look like any other
+                # and no later run would process the document again.
+                self.logger.error(f"No typed areas for {name}: {str(e)}")
+                return (name, self.TYPED_AREAS_FAILED, f"Typed areas not available: {str(e)}")
+
         return self._send_pdf(
             service, name, open_handle, generate_ids, consolidate_header,
             consolidate_citations, include_raw_citations, include_raw_affiliations,
-            tei_coordinates, segment_sentences, flavor, start, end
+            tei_coordinates, segment_sentences, flavor, start, end,
+            typed_areas=typed_areas
         )
+
+    def _wants_typed_areas(
+            self,
+            service: str,
+            typed_area: bool,
+            typed_areas_dir: Optional[str],
+            typed_area_server: Optional[str]
+    ) -> bool:
+        """Tell whether typed areas are asked for, and mean something to the service.
+
+        Naming a directory or a server asks for them as much as the flag does.
+        """
+        if not (typed_area or typed_areas_dir or typed_area_server):
+            return False
+        if service not in self.TYPED_AREAS_SERVICES:
+            if service not in self._typed_areas_warned:
+                self._typed_areas_warned.add(service)
+                self.logger.warning(
+                    f"{service} does not take typed areas, they are not sent "
+                    f"(services that do: {', '.join(self.TYPED_AREAS_SERVICES)})")
+            return False
+        return True
+
+    def _resolve_typed_areas(
+            self,
+            name: str,
+            pdf_dir: Optional[str],
+            open_handle: Callable[[], BinaryIO],
+            typed_areas_dir: Optional[str],
+            typed_area_server: Optional[str]
+    ) -> str:
+        """Return the typed areas of a document, as the JSON array GROBID expects.
+
+        They come from the layout server when ``typed_area_server`` is set
+        (the document is posted to it), and otherwise from the file
+        ``<document name>.typed_areas.json`` that a previous run or another
+        tool left. That file is looked up - and the answer of the server
+        saved - in ``typed_areas_dir``, or next to the PDF when the document
+        is a local file. A document read from an archive, an object store or
+        memory has no such place: it needs ``typed_areas_dir`` or the server.
+
+        The file is not called ``<document name>.json``: that is the name of
+        the JSON output of this client (``--json``), which would overwrite
+        it, or be read as typed areas on the next run.
+
+        Raises TypedAreasError when there is nothing to send. GROBID drops
+        without a word what is not an array of areas, so this is checked here.
+        """
+        stem = pathlib.Path(name).stem
+        directory = os.path.expanduser(typed_areas_dir) if typed_areas_dir else pdf_dir
+        sidecar = None
+        if directory is not None:
+            sidecar = os.path.join(directory, f"{stem}{self.TYPED_AREAS_SUFFIX}")
+
+        if typed_area_server:
+            layout = self._fetch_typed_areas(name, open_handle, typed_area_server)
+            source = typed_area_server
+            if sidecar is not None:
+                # Kept for the runs to come, which can then do without the server
+                try:
+                    self._write_atomic(sidecar, json.dumps(layout, ensure_ascii=False, indent=2))
+                    self.logger.debug(f"Saved typed areas to {sidecar}")
+                except OSError as e:
+                    self.logger.warning(f"Failed to save typed areas to {sidecar}: {str(e)}")
+        elif sidecar is None:
+            raise TypedAreasError(
+                "the document is not a local file, so there is no directory to look for "
+                f"{stem}{self.TYPED_AREAS_SUFFIX} in: give typed_areas_dir or typed_area_server")
+        else:
+            source = sidecar
+            try:
+                with open(sidecar, "r", encoding="utf-8") as f:
+                    layout = json.load(f)
+            except FileNotFoundError:
+                raise TypedAreasError(f"{sidecar} not found")
+            except (OSError, ValueError) as e:
+                raise TypedAreasError(f"{sidecar} cannot be read: {str(e)}")
+
+        # A layout server answers with the areas under "elements";
+        # GROBID takes the array alone
+        areas = layout.get("elements") if isinstance(layout, dict) else layout
+        if not isinstance(areas, list):
+            raise TypedAreasError(f"{source} does not hold a JSON array of areas")
+        return json.dumps(areas)
+
+    def _fetch_typed_areas(self, name: str, open_handle: Callable[[], BinaryIO], server: str) -> Any:
+        """Post a document to the layout server and return its JSON answer."""
+        try:
+            with open_handle() as pdf_handle:
+                response = requests.post(
+                    server,
+                    files={"file": (os.path.basename(name), pdf_handle, "application/pdf")},
+                    timeout=self.config["timeout"]
+                )
+        except (requests.exceptions.RequestException, OSError) as e:
+            raise TypedAreasError(f"request to {server} failed: {str(e)}")
+        if response.status_code != 200:
+            raise TypedAreasError(f"{server} answered {response.status_code}")
+        try:
+            return response.json()
+        except ValueError as e:
+            raise TypedAreasError(f"{server} did not answer with JSON: {str(e)}")
 
     def _send_pdf(
             self,
@@ -2232,7 +2445,8 @@ class GrobidClient(ApiClient):
             segment_sentences: bool,
             flavor: Optional[str] = None,
             start: int = -1,
-            end: int = -1
+            end: int = -1,
+            typed_areas: Optional[str] = None
     ) -> Tuple[str, int, Optional[str]]:
         """Post one document, re-posting it from a fresh stream while the server answers 503.
 
@@ -2266,6 +2480,8 @@ class GrobidClient(ApiClient):
             the_data["start"] = str(start)
         if end and end > 0:
             the_data["end"] = str(end)
+        if typed_areas is not None:
+            the_data["typedAreas"] = typed_areas
 
         while True:
             pdf_handle: Optional[BinaryIO] = None
@@ -2320,7 +2536,10 @@ class GrobidClient(ApiClient):
             tei_coordinates: bool = False,
             segment_sentences: bool = False,
             flavor: Optional[str] = None,
-            verbose: bool = False
+            verbose: bool = False,
+            typed_area: bool = False,
+            typed_areas_dir: Optional[str] = None,
+            typed_area_server: Optional[str] = None
     ) -> list:
         """Process several documents concurrently and return their results.
 
@@ -2369,7 +2588,10 @@ class GrobidClient(ApiClient):
                         include_raw_affiliations,
                         tei_coordinates,
                         segment_sentences,
-                        flavor
+                        flavor,
+                        typed_area=typed_area,
+                        typed_areas_dir=typed_areas_dir,
+                        typed_area_server=typed_area_server
                     ))
                 # Collected in submission order rather than with as_completed():
                 # in-memory documents have no filenames to be matched back on later.
@@ -2601,6 +2823,24 @@ def main() -> None:
         help="Convert TEI output to Markdown format",
     )
     parser.add_argument(
+        "--typed_area", "--typed-area",
+        dest="typed_area",
+        action="store_true",
+        help="send the typed areas of each PDF (its figures, tables and areas to ignore) to GROBID, read from <name>.typed_areas.json next to the PDF; a PDF without them is reported as an error",
+    )
+    parser.add_argument(
+        "--typed_areas_dir", "--typed-areas-dir",
+        dest="typed_areas_dir",
+        default=None,
+        help="directory of the <name>.typed_areas.json files, instead of the directory of each PDF (implies --typed_area)",
+    )
+    parser.add_argument(
+        "--typed_area_server", "--typed-area-server",
+        dest="typed_area_server",
+        default=None,
+        help="URL of a layout server (e.g. PaddlePaddle) each PDF is posted to for its typed areas; the answers are saved as <name>.typed_areas.json (implies --typed_area)",
+    )
+    parser.add_argument(
         "--no-sign-request",
         dest="no_sign_request",
         action="store_true",
@@ -2627,6 +2867,9 @@ def main() -> None:
     flavor = args.flavor
     json_output = args.json
     markdown_output = args.markdown
+    typed_area = args.typed_area
+    typed_areas_dir = args.typed_areas_dir
+    typed_area_server = args.typed_area_server
 
     # Initialize n with default value
     n = 10
@@ -2730,7 +2973,10 @@ def main() -> None:
             flavor=flavor,
             json_output=json_output,
             markdown_output=markdown_output,
-            skip_errors=skip_errors
+            skip_errors=skip_errors,
+            typed_area=typed_area,
+            typed_areas_dir=typed_areas_dir,
+            typed_area_server=typed_area_server
         )
     except KeyboardInterrupt:
         # Outputs are written atomically and finished documents are skipped

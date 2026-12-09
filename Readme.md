@@ -38,6 +38,7 @@ concurrent processing capabilities for PDF documents, reference strings, and pat
 - **S3 Streaming**: Read PDFs and zips straight from `s3://` (range-streamed, no full download) with the optional `[s3]` extra
 - **Hugging Face Inputs**: Read PDFs and zips straight from a dataset or a bucket (`hf://datasets/...`, `hf://buckets/...`) with the optional `[hf]` extra
 - **In-Memory Documents**: Send PDFs held as bytes straight to GROBID, without writing them to disk first
+- **Typed Areas**: Send the layout of each PDF (figures, tables, areas to ignore) along with it, from pre-computed files or a layout server
 
 ## 📋 Prerequisites
 
@@ -158,6 +159,9 @@ grobid_client [OPTIONS] SERVICE
 | `--flavor`                   | Processing flavor for fulltext extraction |
 | `--json`                     | Convert TEI output to JSON format         |
 | `--markdown`                 | Convert TEI output to Markdown format     |
+| `--typed_area`               | Send the typed areas of each PDF, read from `<name>.typed_areas.json` next to it |
+| `--typed_areas_dir`          | Directory of the `<name>.typed_areas.json` files (implies `--typed_area`) |
+| `--typed_area_server`        | URL of a layout server to ask the typed areas to (implies `--typed_area`) |
 
 
 #### Examples
@@ -183,6 +187,12 @@ grobid_client --input ~/docs --force --segment_sentences --json processFulltextD
 
 # Resume an interrupted run without retrying the documents that already failed
 grobid_client --input ~/docs --output ~/results --skip_errors processFulltextDocument
+
+# Typed areas, asked to a layout server and kept in ~/areas
+grobid_client --input ~/pdfs --output ~/results --typed_areas_dir ~/areas --typed_area_server http://localhost:8000/process processFulltextDocument
+
+# Typed areas, from the files computed beforehand (or kept by the run above)
+grobid_client --input ~/pdfs --output ~/results --typed_areas_dir ~/areas processFulltextDocument
 
 # Process PDFs directly from a zip or tar.gz archive (streamed, not fully decompressed)
 grobid_client --input ~/papers.zip --output ~/results processFulltextDocument
@@ -242,6 +252,26 @@ grobid_client --input "~/data/**/*.pdf"   --output ~/results processFulltextDocu
 > (`<name>_<status>.txt`, e.g. `paper_500.txt`) next to the expected TEI output. Drop the flag (or use `--force`) to
 > retry them. Error files are kept in sync automatically: the marker is deleted once the document is processed
 > successfully, and replaced when the same document fails again with a different status code.
+
+> [!NOTE]
+> **Typed areas.** GROBID can be told where the figures and tables of a PDF are, and which areas to leave out,
+> instead of finding them by itself: a JSON array of areas, each one
+> `{"page": 1, "x": 100, "y": 200, "width": 300, "height": 150, "type": "figure"}` (points, from the upper-left
+> corner of the page; `type` is `figure`, `table`, `ignore` or `paratext`). The client sends the areas of each PDF
+> in the `typedAreas` parameter of `processFulltextDocument`, `processHeaderDocument` and `processReferences`.
+> - **From files**: `--typed_area` reads the areas of `paper.pdf` from `paper.typed_areas.json` next to it, and
+>   `--typed_areas_dir` from that directory instead, where files are found by the name of the PDF alone, whatever
+>   its subdirectory. The file holds the array, or an object with the array under `elements`. Inputs that are not
+>   local files (archives, `s3://`, `hf://`) have no directory of their own and need `--typed_areas_dir`.
+> - **From a layout server** (a PaddlePaddle layout service, for instance): `--typed_area_server` is the complete URL
+>   each PDF is posted to (as the `file` part of a multipart request), and whose JSON answer has the same two forms.
+>   The answer is saved as `<name>.typed_areas.json` (in `--typed_areas_dir`, or next to the PDF), so that later
+>   runs can do without the server. The layout server gets one request per document in flight: give it as many
+>   workers as the concurrency `--n` of the client.
+> - **A PDF without typed areas is not processed.** When the file is missing or is not an array of areas, or when
+>   the layout server fails, the PDF is not sent to GROBID and is reported as an error with the marker
+>   `<name>_424.txt`: the next run takes it up again, as for any other error.
+> - The GROBID server must support typed areas: one that does not ignores the parameter, without an error.
 
 ### Python Library
 
@@ -308,7 +338,15 @@ client.process(
     skip_errors=True
 )
 
-```python
+# Send the typed areas of each PDF, asked to a layout server and kept in /path/to/areas
+client.process(
+    service="processFulltextDocument",
+    input_path="/path/to/pdfs",
+    output="/path/to/output",
+    typed_areas_dir="/path/to/areas",
+    typed_area_server="http://localhost:8000/process"
+)
+
 # Process citation lists
 client.process(
     service="processCitationList",

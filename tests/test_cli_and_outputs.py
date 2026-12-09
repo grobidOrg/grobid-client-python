@@ -101,6 +101,8 @@ class TestMain:
                 '--skip_errors', '--tei_coordinates', '--segment_sentences', '--verbose',
                 '--flavor', 'article/light', '--json', '--markdown', '--no-sign-request',
                 '--hf-token', 'hf_secret',
+                '--typed_area', '--typed_areas_dir', os.path.join(d, 'areas'),
+                '--typed_area_server', 'http://layout:8000/process',
                 'processFulltextDocument',
             ])
             pp.assert_called_once()
@@ -114,6 +116,8 @@ class TestMain:
                 'segment_sentences': True, 'force': True, 'verbose': True,
                 'flavor': 'article/light', 'json_output': True,
                 'markdown_output': True, 'skip_errors': True,
+                'typed_area': True, 'typed_areas_dir': os.path.join(d, 'areas'),
+                'typed_area_server': 'http://layout:8000/process',
             }
             assert constructed == {'config_path': 'my.json', 'verbose': True,
                                    's3_no_sign_request': True, 'hf_token': 'hf_secret',

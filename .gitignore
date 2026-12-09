@@ -24,3 +24,4 @@ grobid_client_python.egg-info/
 .coverage
 coverage.xml
 .pytest_cache/
+.venv
