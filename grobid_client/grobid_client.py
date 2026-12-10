@@ -122,6 +122,11 @@ class GrobidClient(ApiClient):
         'queue_size': None,
         'sleep_time': 5,
         'timeout': 180,
+        # With dynamic_timeout a request that times out is sent again with
+        # twice the timeout, up to max_timeout, and the raised timeout is
+        # kept for the requests that follow
+        'dynamic_timeout': False,
+        'max_timeout': 720,
         'coordinates': [
             "title",
             "persName",
@@ -157,7 +162,9 @@ class GrobidClient(ApiClient):
             check_server: bool = True,
             verbose: bool = False,
             s3_no_sign_request: bool = False,
-            hf_token: Optional[str] = None
+            hf_token: Optional[str] = None,
+            dynamic_timeout: Optional[bool] = None,
+            max_timeout: Optional[int] = None
     ) -> None:
         # Store verbose parameter for logging configuration
         self.verbose = verbose
@@ -173,6 +180,9 @@ class GrobidClient(ApiClient):
         # Set when a run is being interrupted: the worker threads waiting to
         # re-post a document to a busy server give up instead of retrying
         self._stopping = threading.Event()
+        # Held while the timeout is raised (see _raise_timeout): the worker
+        # threads that time out together must raise it once, not once each
+        self._timeout_lock = threading.Lock()
         # Output file -> the input writing it in the current run (see
         # _claim_output_file)
         self._output_claims: dict = {}
@@ -193,7 +203,9 @@ class GrobidClient(ApiClient):
             'queue_size': queue_size,
             'coordinates': coordinates,
             'sleep_time': sleep_time,
-            'timeout': timeout
+            'timeout': timeout,
+            'dynamic_timeout': dynamic_timeout,
+            'max_timeout': max_timeout
         })
 
         # Configure logging based on config and verbose flag
@@ -270,6 +282,37 @@ class GrobidClient(ApiClient):
             return False
         self.logger.warning(f"Server busy (503), retrying {file_path} after {self.config['sleep_time']} seconds")
         return not self._stopping.wait(self.config["sleep_time"])
+
+    def _raise_timeout(self, name: str, used: float) -> bool:
+        """Raise the timeout after a request that timed out with `used` seconds.
+
+        Returns True when the document is to be sent again: the timeout is
+        now above the one it failed with. Without dynamic_timeout, at the
+        maximum, or when the run is being interrupted, returns False and the
+        document is reported as timed out.
+
+        The timeout is doubled up to max_timeout and stays raised for the
+        requests that follow, in every worker thread: a server slow enough
+        to time out once is likely to do so again. Workers that timed out
+        with the same timeout raise it once between them.
+        """
+        if not self.config.get("dynamic_timeout") or self._stopping.is_set():
+            return False
+        with self._timeout_lock:
+            current = self.config["timeout"]
+            if current > used:
+                # another worker raised it while this request was waiting
+                return True
+            max_timeout = self.config.get("max_timeout", self.DEFAULT_CONFIG["max_timeout"])
+            if current >= max_timeout:
+                return False
+            raised = min(current * 2, max_timeout)
+            self.config["timeout"] = raised
+        self.logger.warning(
+            f"Request timeout for {name} after {used}s: timeout raised to {raised}s "
+            f"(maximum {max_timeout}s), sending the document again"
+        )
+        return True
 
     EMPTY_ANSWER = "The server answered 200 with an empty body"
 
@@ -2485,6 +2528,7 @@ class GrobidClient(ApiClient):
 
         while True:
             pdf_handle: Optional[BinaryIO] = None
+            timeout = self.config['timeout']
             try:
                 pdf_handle = open_handle()
                 files = {
@@ -2497,12 +2541,14 @@ class GrobidClient(ApiClient):
                 }
                 res, status = self.post(
                     url=the_url, files=files, data=the_data, headers={"Accept": "text/plain"},
-                    timeout=self.config['timeout']
+                    timeout=timeout
                 )
             # requests' exceptions derive from IOError, so they have to be
             # caught before it or every timeout/connection error would be
             # reported as a failure to open the file (status 400).
             except requests.exceptions.ReadTimeout as e:
+                if self._raise_timeout(name, timeout):
+                    continue
                 self.logger.error(f"Request timeout for {name}: {str(e)}")
                 return (name, 408, f"Request timeout: {str(e)}")
             except requests.exceptions.RequestException as e:
@@ -2671,12 +2717,15 @@ class GrobidClient(ApiClient):
         the_data["citations"] = references
 
         while True:
+            timeout = self.config['timeout']
             try:
                 res, status = self.post(
                     url=the_url, data=the_data, headers={"Accept": "application/xml"},
-                    timeout=self.config['timeout']
+                    timeout=timeout
                 )
             except requests.exceptions.ReadTimeout as e:
+                if self._raise_timeout(txt_file, timeout):
+                    continue
                 self.logger.error(f"Request timeout for {txt_file}: {str(e)}")
                 return (txt_file, 408, f"Request timeout: {str(e)}")
             except requests.exceptions.RequestException as e:
@@ -2785,6 +2834,12 @@ def main() -> None:
         help="skip input files that already failed in a previous run (an error file <name>_<status>.txt exists next to the expected tei output); ignored when --force is used",
     )
     parser.add_argument(
+        "--dynamic-timeout", "--dynamic_timeout",
+        dest="dynamic_timeout",
+        action="store_true",
+        help="when a request times out, send the document again with twice the timeout, up to the 'max_timeout' of the config file (720 seconds by default); the raised timeout is kept for the rest of the run",
+    )
+    parser.add_argument(
         "--tei_coordinates", "--teiCoordinates",
         dest="tei_coordinates",
         action="store_true",
@@ -2890,6 +2945,8 @@ def main() -> None:
                          'hf_token': args.hf_token}
         if args.server is not None:  # Only override if user specified a different server
             client_kwargs['grobid_server'] = args.server
+        if args.dynamic_timeout:  # Absent, the option leaves the config file its say
+            client_kwargs['dynamic_timeout'] = True
 
         client = GrobidClient(**client_kwargs)
         # Now use the client's logger for all subsequent logging

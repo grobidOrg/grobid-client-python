@@ -1,6 +1,8 @@
 {
   "grobid_server": "http://localhost:8070",
   "timeout": 180,
+  "dynamic_timeout": false,
+  "max_timeout": 720,
   "sleep_time": 5,
   "coordinates": [
     "title",
