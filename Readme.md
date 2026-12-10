@@ -142,6 +142,7 @@ grobid_client [OPTIONS] SERVICE
 | `--config`      | Config file path                                  | Optional                |
 | `--force`       | Overwrite existing files                          | False                   |
 | `--skip_errors` | Also skip documents that failed in a previous run | False                   |
+| `--dynamic-timeout` | When a request times out, send the document again with twice the timeout, up to `max_timeout` | False |
 | `--verbose`     | Enable verbose logging                            | False                   |
 | `--hf-token`    | Hugging Face token for private or gated `hf://` inputs | `HF_TOKEN`, then `hf auth login` |
 
@@ -450,6 +451,8 @@ settings.
   "grobid_server": "http://localhost:8070",
   "sleep_time": 5,
   "timeout": 180,
+  "dynamic_timeout": false,
+  "max_timeout": 720,
   "coordinates": [
     "title",
     "persName",
@@ -475,12 +478,34 @@ settings.
 | `queue_size`    | Number of files queued per processing chunk. See [Choosing a queue size](#choosing-a-queue-size). | 1000 for local directories, 1.2 × `n` for archives, S3 and Hugging Face |
 | `sleep_time`    | Wait time when server is busy (seconds)                                                                          | 5                       |
 | `timeout`       | Client-side timeout (seconds)                                                                                    | 180                     |
+| `dynamic_timeout` | Send a document that timed out again, with a longer timeout. See [Dynamic timeout](#dynamic-timeout).          | `false`                 |
+| `max_timeout`   | The longest timeout `dynamic_timeout` raises to (seconds)                                                        | 720                     |
 | `coordinates`   | XML elements for coordinate extraction                                                                           | See above               |
 | `logging`       | Logging configuration (level, format, file output)                                                              | See Logging section     |
 
 > [!TIP]
 > Since version 0.0.12, the config file is optional. The client will use default localhost settings if no configuration
 > is provided.
+
+### Dynamic timeout
+
+A request that takes longer than `timeout` is given up and its document is reported as an `HTTP 408` error. With
+`--dynamic-timeout` (or `"dynamic_timeout": true` in the config file, or `GrobidClient(dynamic_timeout=True)`), the
+client adapts instead:
+
+- the document is sent again with **twice the timeout**: 180, then 360, then 720 seconds with the defaults;
+- the raised timeout is **kept for the requests that follow**, of every worker: a server slow enough to time out once
+  is likely to do so again;
+- the timeout is never raised above `max_timeout` (720 seconds by default). A document that still times out there is
+  reported as an `HTTP 408` error, as without the option.
+
+```bash
+grobid_client --input ~/documents --output ~/results --dynamic-timeout processFulltextDocument
+```
+
+GROBID keeps working on a request the client has given up, so a document that is sent again adds to the load of the
+server for a while. If most documents time out, lower the concurrency `--n` or set a longer `timeout` from the start
+rather than relying on this option.
 
 ### Choosing a queue size
 
@@ -506,7 +531,8 @@ explicitly only if you need to override that. A few guidelines:
 > is enabled, GROBID queries external services (e.g. CrossRef) to enrich the extracted references. This is considerably
 > slower than a plain extraction, and a low `timeout` frequently causes `HTTP 408 (Request Timeout)` errors.
 > Set the `timeout` to at least **120 seconds (2-3 minutes recommended)** when consolidating citations. The client emits
-> a warning when consolidation is requested with a timeout below 120 seconds.
+> a warning when consolidation is requested with a timeout below 120 seconds. With `--dynamic-timeout` the client
+> raises the timeout by itself when a request times out: see [Dynamic timeout](#dynamic-timeout).
 > See [issue #54](https://github.com/grobidOrg/grobid-client-python/issues/54).
 
 ### Logging Configuration

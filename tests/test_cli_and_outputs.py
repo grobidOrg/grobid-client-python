@@ -100,7 +100,7 @@ class TestMain:
                 '--include_raw_citations', '--include_raw_affiliations', '--force',
                 '--skip_errors', '--tei_coordinates', '--segment_sentences', '--verbose',
                 '--flavor', 'article/light', '--json', '--markdown', '--no-sign-request',
-                '--hf-token', 'hf_secret',
+                '--hf-token', 'hf_secret', '--dynamic-timeout',
                 '--typed_area', '--typed_areas_dir', os.path.join(d, 'areas'),
                 '--typed_area_server', 'http://layout:8000/process',
                 'processFulltextDocument',
@@ -121,7 +121,8 @@ class TestMain:
             }
             assert constructed == {'config_path': 'my.json', 'verbose': True,
                                    's3_no_sign_request': True, 'hf_token': 'hf_secret',
-                                   'grobid_server': 'http://srv:8070'}
+                                   'grobid_server': 'http://srv:8070',
+                                   'dynamic_timeout': True}
 
     def test_defaults_when_no_flag_is_given(self):
         with tempfile.TemporaryDirectory() as d:
