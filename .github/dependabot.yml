@@ -7,3 +7,12 @@ updates:
       interval: "weekly"
     commit-message:
       prefix: "ci"
+
+  # Python dependencies: requirements.txt and the optional dependencies
+  # (s3, hf, dev) of pyproject.toml, checked once a month
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    commit-message:
+      prefix: "deps"
