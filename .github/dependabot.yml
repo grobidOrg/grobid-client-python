@@ -7,3 +7,16 @@ updates:
       interval: "weekly"
     commit-message:
       prefix: "ci"
+
+  # Python dependencies: requirements.txt and the optional dependencies
+  # (s3, hf, dev) of pyproject.toml. One pull request a month for all of them
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    groups:
+      python-dependencies:
+        patterns:
+          - "*"
+    commit-message:
+      prefix: "deps"
