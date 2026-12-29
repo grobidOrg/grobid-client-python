@@ -3,6 +3,9 @@
   "timeout": 180,
   "dynamic_timeout": false,
   "max_timeout": 720,
+  "ocr": false,
+  "ocr_workers": null,
+  "ocr_dir": null,
   "sleep_time": 5,
   "coordinates": [
     "title",
