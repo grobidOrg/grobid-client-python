@@ -37,6 +37,7 @@ concurrent processing capabilities for PDF documents, reference strings, and pat
 - **Archive Streaming**: Process files directly from `.zip`/`.tar`/`.tar.gz` archives without fully decompressing them
 - **S3 Streaming**: Read PDFs and zips straight from `s3://` (range-streamed, no full download) with the optional `[s3]` extra
 - **Hugging Face Inputs**: Read PDFs and zips straight from a dataset or a bucket (`hf://datasets/...`, `hf://buckets/...`) with the optional `[hf]` extra
+- **OCR of Scanned PDFs**: Read the pages of the PDFs GROBID finds no text in, on this machine, with the optional `[ocr]` extra
 - **In-Memory Documents**: Send PDFs held as bytes straight to GROBID, without writing them to disk first
 - **Typed Areas**: Send the layout of each PDF (figures, tables, areas to ignore) along with it, from pre-computed files or a layout server
 
@@ -69,6 +70,9 @@ pip install "grobid-client-python[s3]"
 
 # to read inputs from Hugging Face datasets and buckets (hf:// URIs), install the optional 'hf' extra:
 pip install "grobid-client-python[hf]"
+
+# With OCR of scanned PDFs
+pip install "grobid-client-python[ocr]"
 ```
 
 ### Development Version
@@ -163,6 +167,9 @@ grobid_client [OPTIONS] SERVICE
 | `--typed_area`               | Send the typed areas of each PDF, read from `<name>.typed_areas.json` next to it |
 | `--typed_areas_dir`          | Directory of the `<name>.typed_areas.json` files (implies `--typed_area`) |
 | `--typed_area_server`        | URL of a layout server to ask the typed areas to (implies `--typed_area`) |
+| `--ocr`                      | Read the scanned PDFs, which GROBID finds no text in, with an OCR, and send them again |
+| `--ocr_workers`              | Number of pages the OCR reads at the same time (default: half of the cores, at most 4) |
+| `--ocr_dir`                  | Directory to keep the PDFs with the text of the OCR in, reused by later runs (implies `--ocr`) |
 
 
 #### Examples
@@ -274,6 +281,21 @@ grobid_client --input "~/data/**/*.pdf"   --output ~/results processFulltextDocu
 >   `<name>_424.txt`: the next run takes it up again, as for any other error.
 > - The GROBID server must support typed areas: one that does not ignores the parameter, without an error.
 
+> [!NOTE]
+> **Scanned PDFs.** GROBID reads the text of a PDF, not its images: it answers `[NO_BLOCKS]` to a scan. With `--ocr`
+> (requires `pip install "grobid-client-python[ocr]"`), the client reads the pages of such a PDF with
+> [Indra](https://github.com/datalab-to/indra), adds the words to it as invisible text, and sends it to GROBID again.
+> - **On this machine**: Indra runs inside the client, on the CPU, and no document is sent to another service. Its
+>   models (about 110 MB) are downloaded from Hugging Face the first time. PDFs that GROBID can read never go through it.
+> - **`--ocr_workers`** pages are read at the same time, whatever the concurrency `--n`, each on one core. By default,
+>   half of the cores are used, and at most 4.
+> - **`--ocr_dir`** keeps the PDFs with their text, as `<name>.<hash of the scan>.ocr.pdf`. Later runs take them from
+>   there instead of reading the pages again.
+> - **When the OCR fails**, the PDF is reported as an error with the marker `<name>_424.txt`. When there is no text on its
+>   pages either, the answer of GROBID is kept (`<name>_500.txt`).
+
+
+
 ### Python Library
 
 #### Basic Usage
@@ -352,6 +374,14 @@ client.process(
 client.process(
     service="processCitationList",
     input_path="/path/to/citations.txt",
+    output="/path/to/output"
+)
+
+# Read the scanned PDFs too, with an OCR (pip install "grobid-client-python[ocr]")
+client = GrobidClient(ocr=True)
+client.process(
+    service="processFulltextDocument",
+    input_path="/path/to/pdfs",
     output="/path/to/output"
 )
 ```
@@ -453,6 +483,9 @@ settings.
   "timeout": 180,
   "dynamic_timeout": false,
   "max_timeout": 720,
+  "ocr": false,
+  "ocr_workers": null,
+  "ocr_dir": null,
   "coordinates": [
     "title",
     "persName",
@@ -480,6 +513,9 @@ settings.
 | `timeout`       | Client-side timeout (seconds)                                                                                    | 180                     |
 | `dynamic_timeout` | Send a document that timed out again, with a longer timeout. See [Dynamic timeout](#dynamic-timeout).          | `false`                 |
 | `max_timeout`   | The longest timeout `dynamic_timeout` raises to (seconds)                                                        | 720                     |
+| `ocr`           | Read the PDFs GROBID finds no text in with an OCR, and send them again (needs the `[ocr]` extra)                  | `false`                 |
+| `ocr_workers`   | Number of pages the OCR reads at the same time. When unset, half of the cores, at most 4                         | `null`                  |
+| `ocr_dir`       | Directory to keep the PDFs with the text of the OCR in, reused by later runs (turns `ocr` on)                    | `null`                  |
 | `coordinates`   | XML elements for coordinate extraction                                                                           | See above               |
 | `logging`       | Logging configuration (level, format, file output)                                                              | See Logging section     |
 

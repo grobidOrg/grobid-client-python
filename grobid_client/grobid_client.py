@@ -24,6 +24,7 @@ import json
 import argparse
 import fnmatch
 import glob
+import hashlib
 import time
 import concurrent.futures
 import ntpath
@@ -41,6 +42,7 @@ import copy
 
 from .format.TEI2LossyJSON import TEI2LossyJSONConverter
 from .client import ApiClient
+from .ocr import NoTextFoundError, OcrEngine, OcrError, make_searchable
 
 
 def _default_file_mode() -> int:
@@ -109,6 +111,16 @@ class GrobidClient(ApiClient):
     TYPED_AREAS_SERVICES = ("processFulltextDocument", "processHeaderDocument", "processReferences")
     TYPED_AREAS_FAILED = 424
 
+    # What GROBID answers, with status 500, to a PDF without text: a scan.
+    # With the ``ocr`` option the text of its pages is read and added to it,
+    # and it is sent again. A document whose OCR fails gets an error marker
+    # with the status OCR_FAILED.
+    NO_TEXT_ANSWER = "[NO_BLOCKS]"
+    OCR_FAILED = 424
+    OCR_SUFFIX = ".ocr.pdf"
+    # Upper limit of the default number of OCR workers, each busy on one core
+    OCR_MAX_DEFAULT_WORKERS = 4
+
     # Name given to a PDF that is passed as bytes and left unnamed by the caller.
     # A multipart part needs a filename, and GROBID echoes it in its own logs and
     # error messages, so an anonymous document should still be recognisable.
@@ -127,6 +139,13 @@ class GrobidClient(ApiClient):
         # kept for the requests that follow
         'dynamic_timeout': False,
         'max_timeout': 720,
+        # OCR of the PDFs GROBID finds no text in (see _send_with_ocr)
+        'ocr': False,
+        # Pages read at the same time; None follows the number of cores
+        'ocr_workers': None,
+        # Where the PDFs with their text are kept, for the runs to come.
+        # Naming a directory turns the OCR on, as ``ocr`` does
+        'ocr_dir': None,
         'coordinates': [
             "title",
             "persName",
@@ -164,7 +183,10 @@ class GrobidClient(ApiClient):
             s3_no_sign_request: bool = False,
             hf_token: Optional[str] = None,
             dynamic_timeout: Optional[bool] = None,
-            max_timeout: Optional[int] = None
+            max_timeout: Optional[int] = None,
+            ocr: Optional[bool] = None,
+            ocr_workers: Optional[int] = None,
+            ocr_dir: Optional[str] = None
     ) -> None:
         # Store verbose parameter for logging configuration
         self.verbose = verbose
@@ -188,6 +210,11 @@ class GrobidClient(ApiClient):
         self._output_claims: dict = {}
         # Services already warned that they do not take typed areas
         self._typed_areas_warned: set = set()
+        # Reads scanned PDFs; None when the OCR is off
+        self._ocr_engine: Optional[OcrEngine] = None
+        # Scanned PDFs processed thanks to the OCR in the current run
+        self._ocr_count = 0
+        self._ocr_count_lock = threading.Lock()
 
         # Initialize config with defaults
         self.config = copy.deepcopy(self.DEFAULT_CONFIG)
@@ -205,7 +232,10 @@ class GrobidClient(ApiClient):
             'sleep_time': sleep_time,
             'timeout': timeout,
             'dynamic_timeout': dynamic_timeout,
-            'max_timeout': max_timeout
+            'max_timeout': max_timeout,
+            'ocr': ocr,
+            'ocr_workers': ocr_workers,
+            'ocr_dir': ocr_dir
         })
 
         # Configure logging based on config and verbose flag
@@ -221,6 +251,20 @@ class GrobidClient(ApiClient):
                 raise ServerUnavailableException(
                     f"GROBID server {self.config['grobid_server']} does not appear up and running "
                     f"(status: {status})")
+
+        if self.config.get('ocr') or self.config.get('ocr_dir'):
+            self._ocr_engine = self._load_ocr_engine()
+
+    def _load_ocr_engine(self) -> OcrEngine:
+        """Load the OCR now: a missing package or model stops the run before it
+        starts, instead of failing on every scanned PDF."""
+        from .ocr.indra_engine import IndraEngine
+
+        workers = self.config.get('ocr_workers')
+        if workers is None:
+            workers = max(1, min(self.OCR_MAX_DEFAULT_WORKERS, (os.cpu_count() or 1) // 2))
+        self.logger.info(f"Loading the OCR, for {workers} page(s) at the same time")
+        return IndraEngine(workers=workers)
 
     def _set_config_params(self, params: dict) -> None:
         """Set configuration parameters, only if they are not None."""
@@ -635,8 +679,8 @@ class GrobidClient(ApiClient):
             return os.path.abspath(input_name), suffix
         return input_name, suffix
 
-    def _write_atomic(self, filename: str, text: str) -> None:
-        """Write text to filename via a temp file in the same directory, then os.replace.
+    def _write_atomic(self, filename: str, content: Union[str, bytes]) -> None:
+        """Write text, or bytes, to filename via a temp file in the same directory, then os.replace.
 
         A killed process must never leave a partial output behind. process_batch
         decides a document is already done with os.path.isfile() alone, so a TEI
@@ -660,7 +704,8 @@ class GrobidClient(ApiClient):
         # ThreadPoolExecutor cannot collide on the temp path.
         fd, tmp_path = tempfile.mkstemp(dir=str(dest.parent), prefix=".", suffix=".tmp")
         try:
-            tmp_file = os.fdopen(fd, "w", encoding="utf8")
+            tmp_file: Any = (
+                os.fdopen(fd, "wb") if isinstance(content, bytes) else os.fdopen(fd, "w", encoding="utf8"))
         except BaseException:
             # fdopen did not take ownership of fd, so we still have to close it.
             # Past this point the file object owns it and closing it here too
@@ -670,7 +715,7 @@ class GrobidClient(ApiClient):
             raise
         try:
             with tmp_file:
-                tmp_file.write(text)
+                tmp_file.write(content)
             os.chmod(tmp_path, _DEFAULT_FILE_MODE)   # mkstemp gives 0600
             os.replace(tmp_path, str(dest))
         except BaseException:
@@ -819,6 +864,7 @@ class GrobidClient(ApiClient):
         """
         start_time = time.time()
         self._output_claims = {}
+        self._ocr_count = 0
 
         # Expanded once here: every path derived from it below (the exists
         # check, the error markers, the JSON/Markdown siblings) must agree
@@ -1323,6 +1369,8 @@ class GrobidClient(ApiClient):
 
         print(f"Processing completed: {processed} out of {total} files processed", flush=True)
         print(f"Errors: {errors} out of {total} files processed", flush=True)
+        if self._ocr_engine is not None:
+            print(f"OCR: {self._ocr_count} scanned file(s) among the processed ones", flush=True)
         if skipped > 0:
             reason = "already existed or previously failed" if skip_errors else "already existed"
             print(f"Skipped: {skipped} out of {total} files ({reason}, use --force to reprocess)", flush=True)
@@ -1603,6 +1651,7 @@ class GrobidClient(ApiClient):
         """
         start_time = time.time()
         self._output_claims = {}
+        self._ocr_count = 0
         if output is not None:
             output = os.path.expanduser(output)
         self._warn_on_consolidation_timeout(consolidate_citations)
@@ -2365,12 +2414,80 @@ class GrobidClient(ApiClient):
                 self.logger.error(f"No typed areas for {name}: {str(e)}")
                 return (name, self.TYPED_AREAS_FAILED, f"Typed areas not available: {str(e)}")
 
-        return self._send_pdf(
-            service, name, open_handle, generate_ids, consolidate_header,
-            consolidate_citations, include_raw_citations, include_raw_affiliations,
-            tei_coordinates, segment_sentences, flavor, start, end,
-            typed_areas=typed_areas
-        )
+        def send(handle: Callable[[], BinaryIO]) -> Tuple[str, int, Optional[str]]:
+            return self._send_pdf(
+                service, name, handle, generate_ids, consolidate_header,
+                consolidate_citations, include_raw_citations, include_raw_affiliations,
+                tei_coordinates, segment_sentences, flavor, start, end,
+                typed_areas=typed_areas
+            )
+
+        answer = send(open_handle)
+        if self._ocr_engine is not None and self._is_without_text(answer):
+            return self._send_with_ocr(name, open_handle, send, answer, self._ocr_engine)
+        return answer
+
+    def _is_without_text(self, answer: Tuple[str, int, Optional[str]]) -> bool:
+        """Tell whether GROBID found no text at all in a PDF, as in a scan."""
+        _, status, text = answer
+        return status == 500 and self.NO_TEXT_ANSWER in (text or "")
+
+    def _send_with_ocr(
+            self,
+            name: str,
+            open_handle: Callable[[], BinaryIO],
+            send: Callable[[Callable[[], BinaryIO]], Tuple[str, int, Optional[str]]],
+            answer: Tuple[str, int, Optional[str]],
+            engine: OcrEngine
+    ) -> Tuple[str, int, Optional[str]]:
+        """Add the text of its pages to a scanned PDF, and send it again, once.
+
+        ``answer`` is what GROBID said of the PDF as it is. It is the one
+        returned when there is no text on the pages either.
+        """
+        self.logger.info(f"No text in {name}, reading its pages with the OCR")
+        try:
+            searchable = self._searchable_pdf(name, open_handle, engine)
+        except NoTextFoundError:
+            self.logger.warning(f"The OCR found no text in {name}")
+            return answer
+        except (OcrError, OSError) as e:
+            self.logger.error(f"OCR failed for {name}: {str(e)}")
+            return (name, self.OCR_FAILED, f"OCR failed: {str(e)}")
+
+        answer = send(lambda: io.BytesIO(searchable))
+        if answer[1] == 200:
+            with self._ocr_count_lock:
+                self._ocr_count += 1
+        return answer
+
+    def _searchable_pdf(self, name: str, open_handle: Callable[[], BinaryIO], engine: OcrEngine) -> bytes:
+        """Return a scanned PDF with its text, from ocr_dir when it is there already.
+
+        The files of ocr_dir are named after the content of the scan too:
+        those of two documents with the same name must not be mixed up, nor
+        one be used for a scan that was replaced since.
+        """
+        with open_handle() as handle:
+            pdf = handle.read()
+        directory = self.config.get('ocr_dir')
+        if not directory:
+            return make_searchable(pdf, engine, self._stopping.is_set)
+
+        digest = hashlib.sha256(pdf).hexdigest()[:16]
+        kept = os.path.join(
+            os.path.expanduser(directory), f"{pathlib.Path(name).stem}.{digest}{self.OCR_SUFFIX}")
+        if os.path.isfile(kept):
+            self.logger.info(f"Using {kept}")
+            with open(kept, "rb") as f:
+                return f.read()
+        searchable = make_searchable(pdf, engine, self._stopping.is_set)
+        try:
+            self._write_atomic(kept, searchable)
+        except OSError as e:
+            # Not lost for this run, only for the next ones
+            self.logger.warning(f"Failed to save {kept}: {str(e)}")
+        return searchable
 
     def _wants_typed_areas(
             self,
@@ -2896,6 +3013,24 @@ def main() -> None:
         help="URL of a layout server (e.g. PaddlePaddle) each PDF is posted to for its typed areas; the answers are saved as <name>.typed_areas.json (implies --typed_area)",
     )
     parser.add_argument(
+        "--ocr",
+        action="store_true",
+        help='read the pages of the PDFs GROBID finds no text in (scans) with an OCR on this machine, and send them again with their text; needs pip install "grobid-client-python[ocr]"',
+    )
+    parser.add_argument(
+        "--ocr_workers", "--ocr-workers",
+        dest="ocr_workers",
+        type=int,
+        default=None,
+        help="number of pages the OCR reads at the same time, each on one core (default: half of the cores, at most 4)",
+    )
+    parser.add_argument(
+        "--ocr_dir", "--ocr-dir",
+        dest="ocr_dir",
+        default=None,
+        help="directory to keep the PDFs with the text of the OCR in, reused by later runs (implies --ocr)",
+    )
+    parser.add_argument(
         "--no-sign-request",
         dest="no_sign_request",
         action="store_true",
@@ -2947,6 +3082,12 @@ def main() -> None:
             client_kwargs['grobid_server'] = args.server
         if args.dynamic_timeout:  # Absent, the option leaves the config file its say
             client_kwargs['dynamic_timeout'] = True
+        if args.ocr:  # Likewise
+            client_kwargs['ocr'] = True
+        if args.ocr_workers is not None:
+            client_kwargs['ocr_workers'] = args.ocr_workers
+        if args.ocr_dir is not None:
+            client_kwargs['ocr_dir'] = args.ocr_dir
 
         client = GrobidClient(**client_kwargs)
         # Now use the client's logger for all subsequent logging

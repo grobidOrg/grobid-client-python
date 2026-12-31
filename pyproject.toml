@@ -31,6 +31,9 @@ s3 = ["smart_open[s3]>=6.0", "boto3"]
 # Reading inputs from Hugging Face datasets and buckets (hf:// URIs).
 # 1.5.0 is the first release that knows about buckets.
 hf = ["huggingface_hub>=1.5.0"]
+# OCR of scanned PDFs (grobid_client/ocr). The version of Indra is pinned to
+# the 1.3 series, the one evaluated: it also decides which models are used.
+ocr = ["indra-ocr>=1.3.1,<1.4", "pikepdf>=9.0", "pypdfium2>=5.0"]
 # Everything the test-suite needs (moto mocks S3 for tests/test_s3.py, which
 # is skipped without it). `pip install -e .[dev]` as the Readme says.
 dev = [
@@ -44,6 +47,10 @@ dev = [
     "boto3",
     # tests/test_hf.py is skipped without it
     "huggingface_hub>=1.5.0",
+    # tests/test_ocr.py: the text layer is written and read back. Indra itself
+    # is not needed, the tests that run it are skipped without it
+    "pikepdf>=9.0",
+    "pypdfium2>=5.0",
 ]
 
 [tool.setuptools.dynamic]
@@ -71,13 +78,15 @@ disable_error_code = [
 ]
 
 [tool.setuptools]
-packages=['grobid_client', 'grobid_client.format']
+packages=['grobid_client', 'grobid_client.format', 'grobid_client.ocr']
 license-files = []
 
 [tool.setuptools.package-data]
 # Ship the PEP 561 marker so type checkers (e.g. mypy) pick up the inline
 # type hints of this package. See issue #71.
 grobid_client = ["py.typed"]
+# The font of the invisible text added to scanned PDFs
+"grobid_client.ocr" = ["pdf.ttf"]
 
 [project.urls]
 Homepage = "https://github.com/kermitt2/grobid_client_python"
