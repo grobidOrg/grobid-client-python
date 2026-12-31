@@ -3,6 +3,9 @@ name: Build unstable
 # pull_request so that contributions from forks are tested too
 on: [push, pull_request]
 
+permissions:
+  contents: read
+
 concurrency: 
   group: unstable
 
